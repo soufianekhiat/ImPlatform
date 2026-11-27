@@ -373,6 +373,8 @@ ImTextureID target = ImPlatform_CreateRenderTexture(&desc);
 
 // Each frame that needs it (one pass per frame): draw_data maps DisplayPos / DisplaySize to the whole target.
 ImPlatform_QueueRenderPass(target, &draw_data, true);       // true: cleared to transparent first
+// Or keep the target and clear only parts of it (x0, y0, x1, y1) before the pass draws: false where unsupported (DirectX 12 only).
+ImPlatform_QueueRenderPassClearRects(rects, count);
 
 // Rendered over transparent, its colors are premultiplied: draw it with premultiplied alpha.
 ImPlatform_PushPremultipliedAlpha(draw_list);
@@ -638,7 +640,7 @@ run time (DirectX 9: the device's volume texture capability).
 none of its graphics backends. The application links its own implementation of the graphics
 entry points (`ImPlatform_InitGfxAPI`, `ImPlatform_GfxAPINewFrame`, `ImPlatform_GfxAPIRender`,
 `ImPlatform_GfxAPISwapBuffer`, textures, shaders with `ImPlatform_GetShaderLog` and `ImPlatform_SetShaderProgramBlend`,
-the render passes `ImPlatform_GetRenderPassFormat` / `QueueRenderPass` / `PushPremultipliedAlpha` /
+the render passes `ImPlatform_GetRenderPassFormat` / `QueueRenderPass` / `QueueRenderPassClearRects` / `PushPremultipliedAlpha` /
 `PopPremultipliedAlpha`, the samplers `ImPlatform_PushSamplerEx` / `PopSamplerEx`, the `Supports*` queries, and the functions of every optional group above that it keeps) plus:
 
 ```cpp

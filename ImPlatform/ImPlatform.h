@@ -675,6 +675,10 @@ IMPLATFORM_API ImPlatform_PixelFormat ImPlatform_GetRenderPassFormat(void);
 // (render textures are stored bottom-up). Colors rendered over transparent come out premultiplied by alpha: draw them
 // between ImPlatform_PushPremultipliedAlpha() and ImPlatform_PopPremultipliedAlpha(). False when unsupported.
 IMPLATFORM_API bool ImPlatform_QueueRenderPass(ImTextureID target, ImDrawData* draw_data, bool clear);
+// Pixel rectangles (x0, y0, x1, y1) of the next pass target cleared to transparent at the start of the next pass, after
+// its `clear` and before its draw data (to reuse part of a target: blending cannot write zeros). Clamped to the target;
+// the next pass consumes them, count 0 drops them. False when unsupported (DirectX 12 only).
+IMPLATFORM_API bool ImPlatform_QueueRenderPassClearRects(const ImVec4* rects, int count);
 // Draw commands of the window draw list (or `draw`) between them blend as premultiplied alpha (ONE, ONE_MINUS_SRC_ALPHA
 // for color and alpha): texel times vertex color, both premultiplied (fading by a: color (a, a, a, a)). Through draw
 // callbacks, like ImPlatform_PushSampler().
@@ -1867,6 +1871,9 @@ IMPLATFORM_API bool ImPlatform_SupportsCompute(void) { return false; }
 #endif
 #if !IMPLATFORM_GFX_SUPPORT_DEPTH_DRAW
 IMPLATFORM_API bool ImPlatform_SupportsDepthDraw(void) { return false; }
+#endif
+#if IM_CURRENT_GFX != IM_GFX_DIRECTX12
+IMPLATFORM_API bool ImPlatform_QueueRenderPassClearRects(const ImVec4*, int) { return false; }
 #endif
 #endif
 

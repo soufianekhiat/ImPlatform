@@ -105,7 +105,7 @@ static void DestroyRenderPassScene( RenderPassScene& s )
 	s = RenderPassScene();
 }
 
-static bool QueueRenderPassScene( RenderPassScene& s, int size, void ( *draw )( ImDrawList* ) )
+static bool QueueRenderPassScene( RenderPassScene& s, int size, void ( *draw )( ImDrawList* ), bool clear = true )
 {
 	if ( !s.Target )
 	{
@@ -129,7 +129,7 @@ static bool QueueRenderPassScene( RenderPassScene& s, int size, void ( *draw )( 
 	s.Data.DisplayPos = ImVec2( 0, 0 );
 	s.Data.DisplaySize = ImVec2( (float)size, (float)size );
 	s.Data.FramebufferScale = ImVec2( 1, 1 );
-	return s.Target && ImPlatform_QueueRenderPass( s.Target, &s.Data, true );
+	return s.Target && ImPlatform_QueueRenderPass( s.Target, &s.Data, clear );
 }
 
 // Translucent overlapping shapes and text over transparent: what a texture of a vector drawing holds.
@@ -184,6 +184,17 @@ static void DrawRenderPassComposite( ImDrawList* dl )
 	ImPlatform_PopPremultipliedAlpha( dl );
 }
 
+// Frame 2, where supported: rectangles of the first target cleared (one past its edge, clamped), then green drawn in
+// one of them without the full clear.
+static bool g_RenderPassClearRects = false;
+static void QueueRenderPassClearRects()
+{
+	const ImVec4 rects[] = { ImVec4( 0, 0, 16, 16 ), ImVec4( 40, -10, 100, 20 ) };
+	g_RenderPassClearRects = ImPlatform_QueueRenderPassClearRects( rects, 2 );
+	if ( g_RenderPassClearRects )
+		QueueRenderPassScene( g_RenderPassTest, 64, []( ImDrawList* dl ) { dl->AddRectFilled( ImVec2( 0, 0 ), ImVec2( 8, 8 ), IM_COL32( 0, 255, 0, 255 ) ); }, false );
+}
+
 struct RenderPassProbe { int x, y; int rgba[ 4 ]; };
 static int CheckRenderPassProbes( const char* what, const unsigned char* px, int stride, const RenderPassProbe* probes, int count, int channels )
 {
@@ -215,7 +226,9 @@ static int CheckRenderPassTest()
 	}
 	// Pass target: the clear, the orientation and premultiplied colors.
 	const RenderPassProbe target[] = { { 8, 8, { 255, 0, 0, 255 } }, { 48, 8, { 0, 0, 128, 128 } }, { 8, 48, { 0, 0, 0, 0 } }, { 48, 48, { 0, 0, 0, 0 } } };
-	int bad = CheckRenderPassProbes( "target", px, 64, target, 4, 4 );
+	const RenderPassProbe cleared[] = { { 4, 4, { 0, 255, 0, 255 } }, { 12, 12, { 0, 0, 0, 0 } }, { 24, 8, { 255, 0, 0, 255 } }, { 48, 8, { 0, 0, 0, 0 } },
+		{ 48, 24, { 0, 0, 128, 128 } }, { 8, 48, { 0, 0, 0, 0 } } };
+	int bad = g_RenderPassClearRects ? CheckRenderPassProbes( "clear rects", px, 64, cleared, 6, 4 ) : CheckRenderPassProbes( "target", px, 64, target, 4, 4 );
 	// Composite over gray (100) with premultiplied alpha: blue at half coverage is 128 + 100 * 127 / 255.
 	// At half opacity: red 128 + 100 * 127 / 255 = 178 (green, blue 50); blue at a quarter, 64 + 100 * 191 / 255 = 139.
 	if ( DemoReadTexture( g_RenderPassComposite.Target, 0, 0, 128, 128, px, sizeof( px ) ) )
@@ -2513,6 +2526,8 @@ int main( int argc, char** argv )
 		}
 		if ( renderPassTest && renderPassFrame == 1 )
 			QueueRenderPassScene( g_RenderPassComposite, 128, DrawRenderPassComposite );
+		if ( renderPassTest && renderPassFrame == 2 )
+			QueueRenderPassClearRects();
 		if ( shaderTest && renderPassFrame == 0 )
 		{
 #if IMPLATFORM_GFX_SUPPORT_CUSTOM_SHADER

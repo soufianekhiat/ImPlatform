@@ -2354,6 +2354,7 @@ static void ImPlatform_DX12_EndFrame(UINT64 fence) { ImP12_EndFrameUploads(fence
 static ImTextureID g_PassTarget = 0;
 static ImDrawData* g_PassDrawData = NULL;
 static bool        g_PassClear = false;
+static ImVector<ImVec4> g_PassClearRects;
 static ImP12_Texture* g_PassRunning = NULL;     // The pass target while its draw data renders (ImPlatform_CopyCurrentTarget).
 
 IMPLATFORM_API ImPlatform_PixelFormat ImPlatform_GetRenderPassFormat(void) { return ImPlatform_PixelFormat_RGBA8; }   // The ImGui pipeline's RTVFormat.
@@ -2369,20 +2370,44 @@ IMPLATFORM_API bool ImPlatform_QueueRenderPass(ImTextureID target, ImDrawData* d
     return true;
 }
 
+IMPLATFORM_API bool ImPlatform_QueueRenderPassClearRects(const ImVec4* rects, int count)
+{
+    if (count < 0 || (count > 0 && !rects))
+        return false;
+    g_PassClearRects.resize(count);
+    if (count)
+        memcpy(g_PassClearRects.Data, rects, sizeof(ImVec4) * count);
+    return true;
+}
+
 static void ImPlatform_RunRenderPass()
 {
     ImDrawData* draw_data = g_PassDrawData;
     g_PassDrawData = NULL;
     ImP12_Texture* t = draw_data ? ImP12_Find(g_PassTarget) : NULL;
-    if (!t)     // Destroyed since it was queued.
+    if (!draw_data)
         return;
+    if (!t)     // Destroyed since it was queued.
+    {
+        g_PassClearRects.clear();
+        return;
+    }
+    ImVector<D3D12_RECT> rects;     // Clamped to the target, empty ones dropped: an empty list would clear it all.
+    for (const ImVec4& r : g_PassClearRects)
+    {
+        auto clamp = [](float v, UINT size) { return (LONG)(v < 0.0f ? 0.0f : v > (float)size ? (float)size : v); };
+        const D3D12_RECT c = { clamp(r.x, t->w), clamp(r.y, t->h), clamp(r.z, t->w), clamp(r.w, t->h) };
+        if (c.left < c.right && c.top < c.bottom)
+            rects.push_back(c);
+    }
+    g_PassClearRects.clear();
     ID3D12GraphicsCommandList* list = g_GfxData.pCommandList;
     ImP12_Transition(list, *t, D3D12_RESOURCE_STATE_RENDER_TARGET);
+    const float transparent[4] = { 0, 0, 0, 0 };
     if (g_PassClear)
-    {
-        const float transparent[4] = { 0, 0, 0, 0 };
         list->ClearRenderTargetView(t->rtv, transparent, 0, NULL);
-    }
+    if (rects.Size)
+        list->ClearRenderTargetView(t->rtv, transparent, (UINT)rects.Size, rects.Data);
     list->OMSetRenderTargets(1, &t->rtv, FALSE, NULL);
     if (draw_data->OwnerViewport == NULL)
         draw_data->OwnerViewport = ImGui::GetMainViewport();     // The backend keeps its buffers per viewport.
