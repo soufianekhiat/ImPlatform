@@ -640,7 +640,14 @@ static void ImPlatform_RunRenderPass()
     ImDrawData* draw_data = g_PassDrawData;
     g_PassDrawData = NULL;
     ImPlatform_RTTracking_DX9* entry = ImPlatform_FindRT_DX9(g_PassTarget);
-    if (!draw_data || !entry)       // Destroyed since it was queued.
+    if (!draw_data)
+        return;
+    D3DSURFACE_DESC target_desc = {};
+    if (entry)
+        entry->pSurface->GetDesc(&target_desc);
+    ImVector<ImVec4> clear_rects;
+    ImPlatform_TakePassClearRects(target_desc.Width, target_desc.Height, &clear_rects);
+    if (!entry)     // Destroyed since it was queued.
         return;
     LPDIRECT3DDEVICE9 dev = g_GfxData.pDevice;
     IDirect3DSurface9* saved = NULL;
@@ -652,6 +659,14 @@ static void ImPlatform_RunRenderPass()
     dev->SetDepthStencilSurface(NULL);      // The window's depth buffer may be smaller than the target, which Direct3D 9 refuses
     if (g_PassClear)
         dev->Clear(0, NULL, D3DCLEAR_TARGET, D3DCOLOR_ARGB(0, 0, 0, 0), 1.0f, 0);
+    ImVector<D3DRECT> rects;        // Never empty when passed: no rectangles would clear it all.
+    for (const ImVec4& r : clear_rects)
+    {
+        const D3DRECT c = { (LONG)r.x, (LONG)r.y, (LONG)r.z, (LONG)r.w };
+        rects.push_back(c);
+    }
+    if (rects.Size)
+        dev->Clear((DWORD)rects.Size, rects.Data, D3DCLEAR_TARGET, D3DCOLOR_ARGB(0, 0, 0, 0), 1.0f, 0);
     if (draw_data->Textures == NULL)
         draw_data->Textures = &ImGui::GetPlatformIO().Textures;     // The frame's texture updates, before they are drawn.
     ImPlatform_RenderPassLists(draw_data, [](ImDrawData* d) { ImGui_ImplDX9_RenderDrawData(d); });      // Viewport and projection from the draw data.

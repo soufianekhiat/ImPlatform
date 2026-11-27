@@ -1461,6 +1461,7 @@ IMPLATFORM_API void ImPlatform_EndUniformBlock(ImPlatform_ShaderProgram program)
 static ImTextureID g_PassTarget = 0;
 static ImDrawData* g_PassDrawData = NULL;
 static bool        g_PassClear = false;
+static void*       g_PassZeroBuffer = NULL;     // id<MTLBuffer> of zeros, for the clear rectangles.
 
 IMPLATFORM_API ImPlatform_PixelFormat ImPlatform_GetRenderPassFormat(void) { return ImPlatform_PixelFormat_BGRA8; }
 
@@ -1524,8 +1525,11 @@ static void ImPlatform_RunRenderPass()
     if (!draw_data)
         return;
     @autoreleasepool {
+        id<MTLTexture> target = (__bridge id<MTLTexture>)(void*)g_PassTarget;
+        ImVector<ImVec4> clear_rects;
+        ImPlatform_TakePassClearRects((unsigned int)target.width, (unsigned int)target.height, &clear_rects);
         MTLRenderPassDescriptor* desc = [MTLRenderPassDescriptor renderPassDescriptor];
-        desc.colorAttachments[0].texture = (__bridge id<MTLTexture>)(void*)g_PassTarget;
+        desc.colorAttachments[0].texture = target;
         desc.colorAttachments[0].loadAction = g_PassClear ? MTLLoadActionClear : MTLLoadActionLoad;
         desc.colorAttachments[0].storeAction = MTLStoreActionStore;
         desc.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 0);
@@ -1534,6 +1538,21 @@ static void ImPlatform_RunRenderPass()
         ImGui_ImplMetal_NewFrame(desc);     // The pipeline for the target.
         id<MTLCommandQueue> commandQueue = (__bridge id<MTLCommandQueue>)g_GfxData.pCommandQueue;
         id<MTLCommandBuffer> commandBuffer = [commandQueue commandBuffer];
+        if (clear_rects.Size)       // Zeros copied in tiles before the pass: a load action clears the whole attachment.
+        {
+            const NSUInteger tile = IMPLATFORM_PASS_CLEAR_TILE;
+            if (!g_PassZeroBuffer)
+                g_PassZeroBuffer = (__bridge_retained void*)[(__bridge id<MTLDevice>)g_GfxData.pMetalDevice
+                    newBufferWithBytes:ImPlatform_PassClearZeros() length:tile * tile * 4 options:MTLResourceStorageModeShared];
+            id<MTLBlitCommandEncoder> blit = [commandBuffer blitCommandEncoder];
+            for (const ImVec4& r : clear_rects)
+                for (NSUInteger y = (NSUInteger)r.y; y < (NSUInteger)r.w; y += tile)
+                    for (NSUInteger x = (NSUInteger)r.x; x < (NSUInteger)r.z; x += tile)
+                        [blit copyFromBuffer:(__bridge id<MTLBuffer>)g_PassZeroBuffer sourceOffset:0 sourceBytesPerRow:tile * 4 sourceBytesPerImage:tile * tile * 4
+                                  sourceSize:MTLSizeMake(x + tile < (NSUInteger)r.z ? tile : (NSUInteger)r.z - x, y + tile < (NSUInteger)r.w ? tile : (NSUInteger)r.w - y, 1)
+                                   toTexture:target destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(x, y, 0)];
+            [blit endEncoding];
+        }
         id<MTLRenderCommandEncoder> encoder = [commandBuffer renderCommandEncoderWithDescriptor:desc];
         ImDrawData* saved_draw_data = g_CurrentDrawData;
         void* saved_encoder = g_CurrentRenderEncoder;

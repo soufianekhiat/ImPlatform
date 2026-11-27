@@ -6,7 +6,7 @@ Changes since 2.0.0 (the `v2` branch), in progress on the `v3` branch.
 
 ### Added
 - `ImPlatform_QueueRenderPassClearRects()`: pixel rectangles of the next render pass target cleared to transparent
-  before its draw data, to reuse part of a target (DirectX 12; false on the other backends).
+  before its draw data, to reuse part of a target, on every backend.
 - **Blending of custom shader programs** on every backend: by name with `ImPlatform_SetShaderProgramBlendPreset()`
   (alpha, premultiplied, opaque, additive, subtractive, multiplicative, screen, darken, lighten), or
   `ImPlatform_SetShaderProgramBlend()` with an `ImPlatform_BlendDesc` (factors and operation for color and for alpha;

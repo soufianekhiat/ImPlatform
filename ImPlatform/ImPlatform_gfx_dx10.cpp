@@ -275,7 +275,11 @@ static void ImPlatform_RunRenderPass()
     ImDrawData* draw_data = g_PassDrawData;
     g_PassDrawData = NULL;
     ImPlatform_RTTracking_DX10* entry = ImPlatform_FindRT_DX10(g_PassTarget);
-    if (!draw_data || !entry)       // Destroyed since it was queued.
+    if (!draw_data)
+        return;
+    ImVector<ImVec4> clear_rects;
+    ImPlatform_TakePassClearRects(entry ? entry->width : 0, entry ? entry->height : 0, &clear_rects);
+    if (!entry)     // Destroyed since it was queued.
         return;
     ID3D10Device* dev = g_GfxData.pDevice;
     ID3D10ShaderResourceView* nullSRV = NULL;
@@ -285,6 +289,21 @@ static void ImPlatform_RunRenderPass()
     {
         const float transparent[4] = { 0, 0, 0, 0 };
         dev->ClearRenderTargetView(entry->pRTV, transparent);
+    }
+    if (clear_rects.Size)       // Zeros copied in tiles: ClearRenderTargetView clears the whole view.
+    {
+        ID3D10Resource* resource = NULL;
+        entry->pRTV->GetResource(&resource);
+        const UINT tile = IMPLATFORM_PASS_CLEAR_TILE;
+        for (const ImVec4& r : clear_rects)
+            for (UINT y = (UINT)r.y; y < (UINT)r.w; y += tile)
+                for (UINT x = (UINT)r.x; x < (UINT)r.z; x += tile)
+                {
+                    const D3D10_BOX box = { x, y, 0, x + tile < (UINT)r.z ? x + tile : (UINT)r.z, y + tile < (UINT)r.w ? y + tile : (UINT)r.w, 1 };
+                    dev->UpdateSubresource(resource, 0, &box, ImPlatform_PassClearZeros(), tile * 4, 0);
+                }
+        if (resource)
+            resource->Release();
     }
     if (draw_data->Textures == NULL)
         draw_data->Textures = &ImGui::GetPlatformIO().Textures;     // The frame's texture updates, before they are drawn.

@@ -344,6 +344,12 @@ struct ImPlatform_AppData_Win32* ImPlatform_App_GetData_Win32(void);
 // Internal helpers defined in ImPlatform.h (IMPLATFORM_IMPLEMENTATION section).
 // Declared here so standalone-compiled platform backend .cpp files can call them.
 void ImPlatform_NotifyDpiChange(float new_scale);
+// The rectangles of ImPlatform_QueueRenderPassClearRects() for a width x height target, in whole pixels (x0, y0, x1, y1),
+// clamped, empty ones dropped (a 0 x 0 target: none); the list is emptied. Returns their count.
+int ImPlatform_TakePassClearRects(unsigned int width, unsigned int height, ImVector<ImVec4>* out);
+// IMPLATFORM_PASS_CLEAR_TILE squared RGBA8 pixels of zeros, for the backends that clear rectangles by copying zeros.
+#define IMPLATFORM_PASS_CLEAR_TILE 256
+const void* ImPlatform_PassClearZeros(void);
 
 #if IMPLATFORM_APP_SUPPORT_CUSTOM_TITLEBAR
 extern ImPlatform_BorderlessParams g_BorderlessParams;

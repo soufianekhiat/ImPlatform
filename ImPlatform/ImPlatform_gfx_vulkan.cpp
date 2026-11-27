@@ -1694,6 +1694,10 @@ static void ImPlatform_RunRenderPass(VkCommandBuffer cmd)
     ImDrawData* draw_data = g_PassDrawData;
     g_PassDrawData = NULL;
     ImPlatform_RTTracking_Vulkan* entry = draw_data ? ImPlatform_FindRT_Vulkan(g_PassTarget) : NULL;
+    if (!draw_data)
+        return;
+    ImVector<ImVec4> clear_rects;
+    ImPlatform_TakePassClearRects(entry ? entry->width : 0, entry ? entry->height : 0, &clear_rects);
     if (!entry)     // Destroyed since it was queued.
         return;
     const bool clear = g_PassClear || !entry->rendered;    // Undefined content: cleared the first time.
@@ -1722,6 +1726,21 @@ static void ImPlatform_RunRenderPass(VkCommandBuffer cmd)
     vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
                          VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, 0, 1, &barrier, 0, nullptr, 0, nullptr);
     vkCmdBeginRenderPass(cmd, &info, VK_SUBPASS_CONTENTS_INLINE);
+    if (clear_rects.Size)
+    {
+        VkClearAttachment attachment = {};      // Color attachment 0, cleared to zeros.
+        attachment.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+        ImVector<VkClearRect> rects;
+        for (const ImVec4& r : clear_rects)
+        {
+            VkClearRect c = {};
+            c.rect.offset = { (int32_t)r.x, (int32_t)r.y };
+            c.rect.extent = { (uint32_t)(r.z - r.x), (uint32_t)(r.w - r.y) };
+            c.layerCount = 1;
+            rects.push_back(c);
+        }
+        vkCmdClearAttachments(cmd, 1, &attachment, (uint32_t)rects.Size, rects.Data);
+    }
     ImDrawData* saved_draw_data = g_CurrentDrawData;
     g_CurrentDrawData = draw_data;                      // Custom shaders project with it.
     g_CurrentCommandBuffer = cmd;

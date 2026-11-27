@@ -693,8 +693,25 @@ static void ImPlatform_RunRenderPass()
 {
     ImDrawData* draw_data = g_PassDrawData;
     g_PassDrawData = NULL;
-    if (!draw_data || !ImPlatform_PushRenderTarget(g_PassTarget, g_PassClear))     // Destroyed since it was queued.
+    if (!draw_data)
         return;
+    ImPlatform_RTTracking_GL* entry = g_RTTrackingHead;
+    while (entry && entry->tex != (GLuint)(intptr_t)g_PassTarget)
+        entry = entry->next;
+    ImVector<ImVec4> clear_rects;
+    ImPlatform_TakePassClearRects(entry ? entry->width : 0, entry ? entry->height : 0, &clear_rects);
+    if (!entry || !ImPlatform_PushRenderTarget(g_PassTarget, g_PassClear))     // Destroyed since it was queued.
+        return;
+    if (clear_rects.Size)       // The pass draws mirrored (below): row y of the picture is row y of the framebuffer.
+    {
+        glEnable(GL_SCISSOR_TEST);      // ImPlatform_PopRenderTarget restores the scissor.
+        glClearColor(0.f, 0.f, 0.f, 0.f);
+        for (const ImVec4& r : clear_rects)
+        {
+            glScissor((GLint)r.x, (GLint)r.y, (GLsizei)(r.z - r.x), (GLsizei)(r.w - r.y));
+            glClear(GL_COLOR_BUFFER_BIT);
+        }
+    }
     // Render textures are stored bottom-up: mirrored within the display rectangle, rows land top-down.
     const float mirror = draw_data->DisplayPos.y * 2.0f + draw_data->DisplaySize.y;
     for (ImDrawList* list : draw_data->CmdLists)

@@ -1168,8 +1168,27 @@ static void ImPlatform_RunRenderPass()
     ImDrawData* draw_data = g_PassDrawData;
     g_PassDrawData = NULL;
     ImPlatform_TextureTracking_WebGPU* entry = draw_data ? ImPlatform_FindRenderTexture_WebGPU(g_PassTarget) : NULL;
+    if (!draw_data)
+        return;
+    ImVector<ImVec4> clear_rects;
+    ImPlatform_TakePassClearRects(entry ? wgpuTextureGetWidth(entry->texture) : 0, entry ? wgpuTextureGetHeight(entry->texture) : 0, &clear_rects);
     if (!entry)     // Destroyed since it was queued.
         return;
+    const uint32_t tile = IMPLATFORM_PASS_CLEAR_TILE;
+    for (const ImVec4& r : clear_rects)     // Zeros written in tiles, on the queue before the pass is submitted.
+        for (uint32_t y = (uint32_t)r.y; y < (uint32_t)r.w; y += tile)
+            for (uint32_t x = (uint32_t)r.x; x < (uint32_t)r.z; x += tile)
+            {
+                WGPUTexelCopyTextureInfo dst = {};
+                dst.texture = entry->texture;
+                dst.origin = { x, y, 0 };
+                dst.aspect = WGPUTextureAspect_All;
+                WGPUTexelCopyBufferLayout layout = {};
+                layout.bytesPerRow = tile * 4;
+                layout.rowsPerImage = tile;
+                const WGPUExtent3D size = { x + tile < (uint32_t)r.z ? tile : (uint32_t)r.z - x, y + tile < (uint32_t)r.w ? tile : (uint32_t)r.w - y, 1 };
+                wgpuQueueWriteTexture(g_GfxData.queue, &dst, ImPlatform_PassClearZeros(), (size_t)tile * tile * 4, &layout, &size);
+            }
     if (draw_data->Textures == NULL)
         draw_data->Textures = &ImGui::GetPlatformIO().Textures;     // The frame's texture updates, before they are drawn.
     WGPUCommandEncoderDescriptor enc_desc = {};
@@ -1355,7 +1374,7 @@ IMPLATFORM_API ImTextureID ImPlatform_CreateRenderTexture(const ImPlatform_Textu
     tex_desc.mipLevelCount            = 1;
     tex_desc.sampleCount              = 1;
     tex_desc.format                   = format;
-    tex_desc.usage                    = WGPUTextureUsage_TextureBinding | WGPUTextureUsage_RenderAttachment;
+    tex_desc.usage                    = WGPUTextureUsage_TextureBinding | WGPUTextureUsage_RenderAttachment | WGPUTextureUsage_CopyDst;   // CopyDst: the pass clear rectangles.
 
     WGPUTexture texture = wgpuDeviceCreateTexture(g_GfxData.device, &tex_desc);
     if (!texture)

@@ -373,7 +373,7 @@ ImTextureID target = ImPlatform_CreateRenderTexture(&desc);
 
 // Each frame that needs it (one pass per frame): draw_data maps DisplayPos / DisplaySize to the whole target.
 ImPlatform_QueueRenderPass(target, &draw_data, true);       // true: cleared to transparent first
-// Or keep the target and clear only parts of it (x0, y0, x1, y1) before the pass draws: false where unsupported (DirectX 12 only).
+// Or keep the target and clear only parts of it (x0, y0, x1, y1) before the pass draws (clamped to the target).
 ImPlatform_QueueRenderPassClearRects(rects, count);
 
 // Rendered over transparent, its colors are premultiplied: draw it with premultiplied alpha.

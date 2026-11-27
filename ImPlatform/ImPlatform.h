@@ -677,7 +677,7 @@ IMPLATFORM_API ImPlatform_PixelFormat ImPlatform_GetRenderPassFormat(void);
 IMPLATFORM_API bool ImPlatform_QueueRenderPass(ImTextureID target, ImDrawData* draw_data, bool clear);
 // Pixel rectangles (x0, y0, x1, y1) of the next pass target cleared to transparent at the start of the next pass, after
 // its `clear` and before its draw data (to reuse part of a target: blending cannot write zeros). Clamped to the target;
-// the next pass consumes them, count 0 drops them. False when unsupported (DirectX 12 only).
+// the next pass consumes them, count 0 drops them. False when `rects` is NULL with a positive `count`.
 IMPLATFORM_API bool ImPlatform_QueueRenderPassClearRects(const ImVec4* rects, int count);
 // Draw commands of the window draw list (or `draw`) between them blend as premultiplied alpha (ONE, ONE_MINUS_SRC_ALPHA
 // for color and alpha): texel times vertex color, both premultiplied (fading by a: color (a, a, a, a)). Through draw
@@ -1872,9 +1872,38 @@ IMPLATFORM_API bool ImPlatform_SupportsCompute(void) { return false; }
 #if !IMPLATFORM_GFX_SUPPORT_DEPTH_DRAW
 IMPLATFORM_API bool ImPlatform_SupportsDepthDraw(void) { return false; }
 #endif
-#if IM_CURRENT_GFX != IM_GFX_DIRECTX12
-IMPLATFORM_API bool ImPlatform_QueueRenderPassClearRects(const ImVec4*, int) { return false; }
 #endif
+
+// The clear rectangles of the next render pass (ImPlatform_QueueRenderPassClearRects), taken by the backend's pass.
+#if IM_CURRENT_GFX != IM_GFX_CUSTOM
+static ImVector<ImVec4> g_PassClearRects;
+static const unsigned char g_PassClearZeros[IMPLATFORM_PASS_CLEAR_TILE * IMPLATFORM_PASS_CLEAR_TILE * 4] = {};
+
+IMPLATFORM_API bool ImPlatform_QueueRenderPassClearRects(const ImVec4* rects, int count)
+{
+    if (count < 0 || (count > 0 && !rects))
+        return false;
+    g_PassClearRects.resize(count);
+    if (count)
+        memcpy(g_PassClearRects.Data, rects, sizeof(ImVec4) * count);
+    return true;
+}
+
+int ImPlatform_TakePassClearRects(unsigned int width, unsigned int height, ImVector<ImVec4>* out)
+{
+    out->resize(0);
+    for (const ImVec4& r : g_PassClearRects)
+    {
+        auto clamp = [](float v, unsigned int size) { return (float)(unsigned int)(v < 0.0f ? 0.0f : v > (float)size ? (float)size : v); };
+        const ImVec4 c(clamp(r.x, width), clamp(r.y, height), clamp(r.z, width), clamp(r.w, height));
+        if (c.x < c.z && c.y < c.w)
+            out->push_back(c);
+    }
+    g_PassClearRects.resize(0);
+    return out->Size;
+}
+
+const void* ImPlatform_PassClearZeros(void) { return g_PassClearZeros; }
 #endif
 
 // Include platform backend implementation
