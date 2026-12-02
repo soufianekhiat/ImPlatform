@@ -557,6 +557,11 @@ The callback runs on the main thread: before the call returns on Windows and mac
 `ImPlatform_PlatformEvents()` on Linux, where the portal answers while the application keeps running. Without a portal
 (`xdg-desktop-portal` with a GTK or KDE backend) the call returns false.
 
+```cpp
+ImPlatform_OpenURL("https://github.com/ocornut/imgui");     // The default browser, mail client, ... (xdg-open on Linux)
+ImPlatform_RevealInFileManager("C:/exports/picture.png");   // Explorer / Finder / the FileManager1 D-Bus service
+```
+
 #### Window State, System Theme, Clipboard Images
 
 ```cpp

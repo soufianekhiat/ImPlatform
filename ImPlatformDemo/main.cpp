@@ -1753,6 +1753,19 @@ static void PlatformDemo()
 		if ( ImGui::Button( "Folder..." ) )
 			ImPlatform_ShowFileDialog( ImPlatform_FileDialog_OpenFolder, "Choose a folder", NULL, 0, NULL, DialogResult, NULL );
 		ImGui::TextUnformatted( g_DialogResult.begin(), g_DialogResult.end() );
+		if ( ImGui::Button( "Open dearimgui.com" ) )
+			ImPlatform_OpenURL( "https://www.dearimgui.com" );
+		const char* first_end = strchr( g_DialogResult.c_str(), '\n' );
+		if ( first_end && g_DialogResult.c_str()[ 0 ] != '(' )
+		{
+			ImGui::SameLine();
+			if ( ImGui::Button( "Reveal the first path" ) )
+			{
+				ImGuiTextBuffer path;
+				path.append( g_DialogResult.c_str(), first_end );
+				ImPlatform_RevealInFileManager( path.c_str() );
+			}
+		}
 #endif
 	}
 	ImGui::End();
@@ -2720,6 +2733,13 @@ int main( int argc, char** argv )
 #if IMPLATFORM_APP_SUPPORT_FILE_DIALOG
 	if ( argc > 1 && strcmp( argv[ 1 ], "--file-dialog-test" ) == 0 )
 		return ImPlatformDemo_FileDialogTest();
+	// --reveal-test <path>: ImPlatform_RevealInFileManager shows it (a file manager window opens). Exit code: 0 shown, 1 not
+	if ( argc > 2 && strcmp( argv[ 1 ], "--reveal-test" ) == 0 )
+	{
+		const bool shown = ImPlatform_RevealInFileManager( argv[ 2 ] );
+		printf( "%s\n", shown ? "PASS" : "FAIL" );
+		return shown ? 0 : 1;
+	}
 #endif
 #if IMPLATFORM_APP_SUPPORT_CURSOR
 	if ( argc > 1 && strcmp( argv[ 1 ], "--cursor-test" ) == 0 )

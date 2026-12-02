@@ -328,7 +328,7 @@
     #define IMPLATFORM_APP_SUPPORT_CURSOR IMPLATFORM_APP_SUPPORT_WINDOW_STATE
 #endif
 
-// The system's file dialogs: the desktop platform backends.
+// The system's file dialogs, the default applications and the file manager: the desktop platform backends.
 #ifndef IMPLATFORM_APP_SUPPORT_FILE_DIALOG
     #define IMPLATFORM_APP_SUPPORT_FILE_DIALOG IMPLATFORM_APP_SUPPORT_WINDOW_STATE
 #endif
@@ -1676,6 +1676,14 @@ typedef void (*ImPlatform_FileDialogCallback)(void* user_data, const char* const
 // when no dialog could be shown (no portal; one already open on Linux).
 IMPLATFORM_API bool ImPlatform_ShowFileDialog(ImPlatform_FileDialogType type, const char* title, const ImPlatform_FileFilter* filters,
                                               int filter_count, const char* default_path, ImPlatform_FileDialogCallback callback, void* user_data);
+
+// Opens a URL (https:, mailto:, ...) or a file with the application the system gives it. Returns false when it could
+// not be handed over (on Linux, xdg-open is started and its outcome not known).
+IMPLATFORM_API bool ImPlatform_OpenURL(const char* url);
+
+// Shows a file or a folder selected in the system's file manager (Explorer, Finder; on Linux the one answering
+// org.freedesktop.FileManager1, else the folder opened with xdg-open). path: absolute.
+IMPLATFORM_API bool ImPlatform_RevealInFileManager(const char* path);
 
 #endif // IMPLATFORM_APP_SUPPORT_FILE_DIALOG
 

@@ -41,6 +41,7 @@
     #define IMPLATFORM_NATIVE_LINUX 1
     #include <dlfcn.h>
     #include <stdio.h>
+    #include <sys/wait.h>
     #include <time.h>
     #include <unistd.h>
 #else
@@ -1822,6 +1823,33 @@ IMPLATFORM_API bool ImPlatform_ShowFileDialog(ImPlatform_FileDialogType type, co
     return true;
 }
 
+IMPLATFORM_API bool ImPlatform_OpenURL(const char* url)
+{
+    if (!url || !*url)
+        return false;
+    ImVector<wchar_t> wide;
+    ImPlatform_Win32_AppendWide(&wide, url);
+    return (INT_PTR)::ShellExecuteW(NULL, L"open", wide.Data, NULL, NULL, SW_SHOWNORMAL) > 32;
+}
+
+IMPLATFORM_API bool ImPlatform_RevealInFileManager(const char* path)
+{
+    if (!path || !*path)
+        return false;
+    ImVector<wchar_t> wide;
+    ImPlatform_Win32_AppendWide(&wide, path);
+    for (wchar_t& c : wide)
+        c = c == L'/' ? L'\\' : c;
+    const HRESULT com = ::CoInitializeEx(NULL, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+    PIDLIST_ABSOLUTE item = NULL;
+    bool shown = SUCCEEDED(::SHParseDisplayName(wide.Data, NULL, &item, 0, NULL)) && SUCCEEDED(::SHOpenFolderAndSelectItems(item, 0, NULL, 0));
+    if (item)
+        ::CoTaskMemFree(item);
+    if (SUCCEEDED(com))
+        ::CoUninitialize();
+    return shown;
+}
+
 #elif IMPLATFORM_APP_SUPPORT_FILE_DIALOG && IMPLATFORM_NATIVE_MACOS
 extern "C" void* objc_autoreleasePoolPush(void);
 extern "C" void objc_autoreleasePoolPop(void* pool);
@@ -1922,6 +1950,40 @@ IMPLATFORM_API bool ImPlatform_ShowFileDialog(ImPlatform_FileDialogType type, co
     }
     paths.Deliver(callback, user_data);
     objc_autoreleasePoolPop(pool);
+    return true;
+}
+
+static id ImPlatform_Mac_Workspace()
+{
+    return ((id (*)(Class, SEL))objc_msgSend)(objc_getClass("NSWorkspace"), sel_registerName("sharedWorkspace"));
+}
+
+// A path (it starts with '/') is a file URL; anything else is taken as a URL
+IMPLATFORM_API bool ImPlatform_OpenURL(const char* url)
+{
+    if (!url || !*url)
+        return false;
+    CFURLRef cf = url[0] == '/' ? CFURLCreateFromFileSystemRepresentation(NULL, (const UInt8*)url, (CFIndex)strlen(url), false)
+                                : CFURLCreateWithBytes(NULL, (const UInt8*)url, (CFIndex)strlen(url), kCFStringEncodingUTF8, NULL);
+    if (!cf)
+        return false;
+    const BOOL opened = ((BOOL (*)(id, SEL, id))objc_msgSend)(ImPlatform_Mac_Workspace(), sel_registerName("openURL:"), (IMPLATFORM_BRIDGE id)cf);
+    CFRelease(cf);
+    return opened;
+}
+
+IMPLATFORM_API bool ImPlatform_RevealInFileManager(const char* path)
+{
+    if (!path || !*path)
+        return false;
+    CFURLRef cf = CFURLCreateFromFileSystemRepresentation(NULL, (const UInt8*)path, (CFIndex)strlen(path), false);
+    if (!cf)
+        return false;
+    const void* items[1] = { cf };
+    CFArrayRef urls = CFArrayCreate(NULL, items, 1, &kCFTypeArrayCallBacks);
+    ((void (*)(id, SEL, id))objc_msgSend)(ImPlatform_Mac_Workspace(), sel_registerName("activateFileViewerSelectingURLs:"), (IMPLATFORM_BRIDGE id)urls);
+    CFRelease(urls);
+    CFRelease(cf);
     return true;
 }
 
@@ -2228,10 +2290,81 @@ static void ImPlatform_Portal_Pump()
     }
 }
 
+// xdg-open, from a grandchild so that no child is left to wait for
+static bool ImPlatform_Linux_XdgOpen(const char* target)
+{
+    const pid_t child = fork();
+    if (child < 0)
+        return false;
+    if (child == 0)
+    {
+        if (fork() == 0)
+        {
+            char* const argv[] = { (char*)"xdg-open", (char*)target, NULL };
+            execvp("xdg-open", argv);
+        }
+        _exit(0);
+    }
+    int status = 0;
+    waitpid(child, &status, 0);
+    return true;
+}
+
+IMPLATFORM_API bool ImPlatform_OpenURL(const char* url)
+{
+    return url && *url && ImPlatform_Linux_XdgOpen(url);
+}
+
+// org.freedesktop.FileManager1.ShowItems(as uris, s startup_id), which Nautilus, Dolphin, Nemo and others answer;
+// without it the folder that holds the item is opened.
+IMPLATFORM_API bool ImPlatform_RevealInFileManager(const char* path)
+{
+    if (!path || path[0] != '/')
+        return false;
+    if (ImPlatform_Portal_Load())
+    {
+        ImGuiTextBuffer uri;
+        uri.append("file://");
+        for (const unsigned char* c = (const unsigned char*)path; *c; ++c)
+            if ((*c >= 'a' && *c <= 'z') || (*c >= 'A' && *c <= 'Z') || (*c >= '0' && *c <= '9') || strchr("/-._~", *c))
+                uri.appendf("%c", *c);
+            else
+                uri.appendf("%%%02X", *c);
+        void* call = g_Portal.new_method_call("org.freedesktop.FileManager1", "/org/freedesktop/FileManager1", "org.freedesktop.FileManager1", "ShowItems");
+        if (call)
+        {
+            ImPlatform_DBusIter args, uris;
+            const char* uri_text = uri.c_str();
+            const char* startup = "";
+            g_Portal.iter_init_append(call, &args);
+            g_Portal.open_container(&args, 'a', "s", &uris);
+            g_Portal.append_basic(&uris, 's', &uri_text);
+            g_Portal.close_container(&args, &uris);
+            g_Portal.append_basic(&args, 's', &startup);
+            void* reply = g_Portal.send_with_reply_and_block(g_Portal.bus, call, 2000, NULL);
+            g_Portal.unref(call);
+            if (reply)
+            {
+                g_Portal.unref(reply);
+                return true;
+            }
+        }
+    }
+    ImVector<char> folder;
+    for (const char* c = path; *c; ++c)
+        folder.push_back(*c);
+    while (folder.Size > 1 && folder.back() != '/')
+        folder.pop_back();
+    folder.push_back(0);
+    return ImPlatform_Linux_XdgOpen(folder.Data);
+}
+
 #elif IMPLATFORM_APP_SUPPORT_FILE_DIALOG
 IMPLATFORM_API bool ImPlatform_ShowFileDialog(ImPlatform_FileDialogType, const char*, const ImPlatform_FileFilter*, int, const char*,
                                               ImPlatform_FileDialogCallback, void*)
 {
     return false;
 }
+IMPLATFORM_API bool ImPlatform_OpenURL(const char*) { return false; }
+IMPLATFORM_API bool ImPlatform_RevealInFileManager(const char*) { return false; }
 #endif

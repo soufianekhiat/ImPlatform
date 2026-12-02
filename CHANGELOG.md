@@ -5,6 +5,9 @@
 Changes since 2.0.0 (the `v2` branch), in progress on the `v3` branch.
 
 ### Added
+- `ImPlatform_OpenURL()` hands a URL or a file to the application the system gives it, and
+  `ImPlatform_RevealInFileManager()` shows a file selected in Explorer, the Finder or the Linux file manager
+  (org.freedesktop.FileManager1 over D-Bus, else its folder with xdg-open).
 - **File dialogs** (`IMPLATFORM_APP_SUPPORT_FILE_DIALOG`: Win32, GLFW, SDL2, SDL3, Cocoa):
   `ImPlatform_ShowFileDialog()` opens one or several files, a folder, or saves a file through the system's own dialog
   (IFileDialog on Windows, NSOpenPanel / NSSavePanel on macOS, the desktop portal's FileChooser over D-Bus on Linux),
