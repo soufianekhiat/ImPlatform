@@ -2029,7 +2029,7 @@ static void PlatformDemo()
 		ImGui::SetNextItemWidth( ImPlatform_EmSize( 8.0f ) );
 		if ( ImGui::SliderFloat( "Max frame rate (0: none)", &max_fps, 0.0f, 240.0f, "%.0f" ) )
 			ImPlatform_SetMaxFrameRate( max_fps );
-		ImGui::Text( "%.1f frames per second", ImGui::GetIO().Framerate );
+		ImGui::Text( "%.1f frames per second, %.2f ms", ImGui::GetIO().Framerate, 1000.0f / ImGui::GetIO().Framerate );
 #if IMPLATFORM_APP_SUPPORT_WINDOW_STATE
 		ImGui::SeparatorText( "Display color profile" );
 		static int changes = -1;
