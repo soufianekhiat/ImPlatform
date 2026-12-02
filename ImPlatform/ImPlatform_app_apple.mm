@@ -4,7 +4,7 @@
 //
 // Objective-C++ with ARC: this file, and the file that includes it through ImPlatform.h with
 // IMPLATFORM_IMPLEMENTATION, are compiled as such. Link the Cocoa and GameController frameworks (imgui_impl_osx).
-// The window has the system's titlebar: no custom titlebar, file drop or window state calls on this platform.
+// The window has the system's titlebar: no custom titlebar or file drop on this platform.
 
 #include "ImPlatform_Internal.h"
 
@@ -199,6 +199,82 @@ IMPLATFORM_API void ImPlatform_DestroyWindow(void)
         [g_Window close];
         g_Window = nil;
         g_Delegate = nil;
+    }
+}
+
+// Window state. Fullscreen is the system's own (a space of its own, animated): ImPlatform_IsFullscreen follows once the
+// animation is over.
+IMPLATFORM_API void ImPlatform_SetFullscreen(bool fullscreen)
+{
+    @autoreleasepool {
+        if (g_Window && fullscreen != ImPlatform_IsFullscreen())
+            [g_Window toggleFullScreen:nil];
+    }
+}
+
+IMPLATFORM_API bool ImPlatform_IsFullscreen(void)
+{
+    return g_Window && (g_Window.styleMask & NSWindowStyleMaskFullScreen) != 0;
+}
+
+IMPLATFORM_API void ImPlatform_SetAlwaysOnTop(bool on_top)
+{
+    g_Window.level = on_top ? NSFloatingWindowLevel : NSNormalWindowLevel;
+}
+
+// The application's Dock icon: macOS gives windows no icon of their own.
+IMPLATFORM_API bool ImPlatform_SetWindowIcon(const unsigned char* rgba, int width, int height)
+{
+    if (!rgba || width <= 0 || height <= 0)
+        return false;
+    @autoreleasepool {
+        NSBitmapImageRep* rep = [[NSBitmapImageRep alloc] initWithBitmapDataPlanes:NULL pixelsWide:width pixelsHigh:height bitsPerSample:8
+                                                                   samplesPerPixel:4 hasAlpha:YES isPlanar:NO colorSpaceName:NSDeviceRGBColorSpace
+                                                                      bitmapFormat:NSBitmapFormatAlphaNonpremultiplied bytesPerRow:width * 4 bitsPerPixel:32];
+        if (!rep || !rep.bitmapData)
+            return false;
+        memcpy(rep.bitmapData, rgba, (size_t)width * height * 4);
+        NSImage* image = [[NSImage alloc] initWithSize:NSMakeSize(width, height)];
+        [image addRepresentation:rep];
+        NSApp.applicationIconImage = image;
+        return true;
+    }
+}
+
+IMPLATFORM_API void ImPlatform_SetWindowTitle(const char* title)
+{
+    @autoreleasepool {
+        NSString* text = title ? [NSString stringWithUTF8String:title] : nil;
+        if (g_Window && text)
+            g_Window.title = text;
+    }
+}
+
+// Cocoa's origin is the bottom left corner of the first screen; Dear ImGui's monitors (imgui_impl_osx) start at its top
+// left corner, as ImPlatform_CreateWindow's position.
+static CGFloat ImPlatform_Apple_ScreenTop(void)
+{
+    return NSScreen.screens.count > 0 ? NSScreen.screens[0].frame.size.height : 0.0;
+}
+
+IMPLATFORM_API void ImPlatform_GetWindowRect(int* x, int* y, int* width, int* height)
+{
+    @autoreleasepool {
+        const NSRect content = g_Window ? [g_Window contentRectForFrameRect:g_Window.frame] : NSZeroRect;
+        if (x) *x = (int)content.origin.x;
+        if (y) *y = (int)(ImPlatform_Apple_ScreenTop() - content.origin.y - content.size.height);
+        if (width) *width = (int)content.size.width;
+        if (height) *height = (int)content.size.height;
+    }
+}
+
+IMPLATFORM_API void ImPlatform_SetWindowRect(int x, int y, int width, int height)
+{
+    @autoreleasepool {
+        if (!g_Window)
+            return;
+        const NSRect content = NSMakeRect(x, ImPlatform_Apple_ScreenTop() - y - height, width, height);
+        [g_Window setFrame:[g_Window frameRectForContentRect:content] display:YES];
     }
 }
 

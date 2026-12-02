@@ -504,6 +504,40 @@ IMPLATFORM_API bool ImPlatform_SetWindowIcon(const unsigned char* rgba, int widt
     g_WindowIcon = icon;
     return true;
 }
+
+IMPLATFORM_API void ImPlatform_SetWindowTitle(const char* title)
+{
+    wchar_t wide[512];
+    if (g_AppData.hWnd && title && ::MultiByteToWideChar(CP_UTF8, 0, title, -1, wide, IM_COUNTOF(wide)) > 0)
+        ::SetWindowTextW(g_AppData.hWnd, wide);
+}
+
+IMPLATFORM_API void ImPlatform_GetWindowRect(int* x, int* y, int* width, int* height)
+{
+    RECT client = {};
+    POINT origin = {};
+    if (g_AppData.hWnd)
+    {
+        ::GetClientRect(g_AppData.hWnd, &client);
+        ::ClientToScreen(g_AppData.hWnd, &origin);
+    }
+    if (x) *x = origin.x;
+    if (y) *y = origin.y;
+    if (width) *width = client.right;
+    if (height) *height = client.bottom;
+}
+
+// The frame around the client area keeps its thickness: the window rectangle is the client one grown by it.
+IMPLATFORM_API void ImPlatform_SetWindowRect(int x, int y, int width, int height)
+{
+    RECT outer = {};
+    int cx = 0, cy = 0, cw = 0, ch = 0;
+    if (!g_AppData.hWnd || !::GetWindowRect(g_AppData.hWnd, &outer))
+        return;
+    ImPlatform_GetWindowRect(&cx, &cy, &cw, &ch);
+    ::SetWindowPos(g_AppData.hWnd, NULL, x - (cx - outer.left), y - (cy - outer.top), width + (outer.right - outer.left) - cw,
+                   height + (outer.bottom - outer.top) - ch, SWP_NOZORDER | SWP_NOACTIVATE);
+}
 #endif // IMPLATFORM_APP_SUPPORT_WINDOW_STATE
 
 IMPLATFORM_API void ImPlatform_DestroyWindow(void)

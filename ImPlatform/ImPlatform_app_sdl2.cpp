@@ -428,6 +428,34 @@ IMPLATFORM_API bool ImPlatform_SetWindowIcon(const unsigned char* rgba, int widt
     SDL_FreeSurface(icon);
     return icon != NULL;
 }
+
+IMPLATFORM_API void ImPlatform_SetWindowTitle(const char* title)
+{
+    if (g_AppData.pWindow && title)
+        SDL_SetWindowTitle(g_AppData.pWindow, title);
+}
+
+IMPLATFORM_API void ImPlatform_GetWindowRect(int* x, int* y, int* width, int* height)
+{
+    int r[4] = {};
+    if (g_AppData.pWindow)
+    {
+        SDL_GetWindowPosition(g_AppData.pWindow, &r[0], &r[1]);
+        SDL_GetWindowSize(g_AppData.pWindow, &r[2], &r[3]);
+    }
+    if (x) *x = r[0];
+    if (y) *y = r[1];
+    if (width) *width = r[2];
+    if (height) *height = r[3];
+}
+
+IMPLATFORM_API void ImPlatform_SetWindowRect(int x, int y, int width, int height)
+{
+    if (!g_AppData.pWindow)
+        return;
+    SDL_SetWindowPosition(g_AppData.pWindow, x, y);
+    SDL_SetWindowSize(g_AppData.pWindow, width, height);
+}
 #endif // IMPLATFORM_APP_SUPPORT_WINDOW_STATE
 
 #endif // IM_CURRENT_PLATFORM == IM_PLATFORM_SDL2

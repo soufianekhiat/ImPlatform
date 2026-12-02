@@ -307,14 +307,15 @@
     #endif
 #endif
 
-// Fullscreen, always on top and the window icon: the desktop platform backends.
+// Fullscreen, always on top, the window icon, title and placement: the desktop platform backends.
 #ifndef IMPLATFORM_APP_SUPPORT_WINDOW_STATE
     #if defined(IM_CURRENT_PLATFORM)
         #if !defined(__EMSCRIPTEN__) && \
             ((IM_CURRENT_PLATFORM == IM_PLATFORM_WIN32) || \
              (IM_CURRENT_PLATFORM == IM_PLATFORM_GLFW)  || \
              (IM_CURRENT_PLATFORM == IM_PLATFORM_SDL2)  || \
-             (IM_CURRENT_PLATFORM == IM_PLATFORM_SDL3))
+             (IM_CURRENT_PLATFORM == IM_PLATFORM_SDL3)  || \
+             (IM_CURRENT_PLATFORM == IM_PLATFORM_APPLE))
             #define IMPLATFORM_APP_SUPPORT_WINDOW_STATE 1
         #else
             #define IMPLATFORM_APP_SUPPORT_WINDOW_STATE 0
@@ -1588,8 +1589,19 @@ IMPLATFORM_API bool ImPlatform_IsFullscreen(void);
 IMPLATFORM_API void ImPlatform_SetAlwaysOnTop(bool on_top);
 
 // The window's icon (title bar, task bar, window switcher) from RGBA8 pixels, rows top-down; the pixels are copied.
-// Returns false when the icon could not be made. macOS and Wayland show the application's icon whatever is set here.
+// Returns false when the icon could not be made. macOS and Wayland show the application's icon whatever is set here
+// (the Cocoa platform sets the application's Dock icon).
 IMPLATFORM_API bool ImPlatform_SetWindowIcon(const unsigned char* rgba, int width, int height);
+
+// The window's title, UTF-8.
+IMPLATFORM_API void ImPlatform_SetWindowTitle(const char* title);
+
+// The window's client area: its top left corner on the screen and its size, in the window system's screen coordinates
+// (pixels on Windows and X11, points on macOS), those of Dear ImGui's monitors (ImGui::GetPlatformIO().Monitors). To save
+// the window's placement, read it while the window is neither maximized nor fullscreen.
+// Wayland does not give windows a position: it reads 0, 0 there and is not set.
+IMPLATFORM_API void ImPlatform_GetWindowRect(int* x, int* y, int* width, int* height);
+IMPLATFORM_API void ImPlatform_SetWindowRect(int x, int y, int width, int height);
 
 #endif // IMPLATFORM_APP_SUPPORT_WINDOW_STATE
 

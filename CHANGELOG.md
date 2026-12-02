@@ -59,9 +59,10 @@ Changes since 2.0.0 (the `v2` branch), in progress on the `v3` branch.
   main window: begin, position, one event per dropped file and per dropped text (a URL for a link or an image dragged
   from a browser), end. Win32 (an OLE drop target) and SDL3 report the drag while it hovers; SDL2 and GLFW at the
   release. `ImPlatform_SetDropFileCallback()` still receives each file. Demo `--drop-test`.
-- **Window state** (`IMPLATFORM_APP_SUPPORT_WINDOW_STATE`: Win32, GLFW, SDL2, SDL3): `ImPlatform_SetFullscreen()` /
+- **Window state** (`IMPLATFORM_APP_SUPPORT_WINDOW_STATE`: Win32, GLFW, SDL2, SDL3, Cocoa): `ImPlatform_SetFullscreen()` /
   `ImPlatform_IsFullscreen()` (borderless, on the monitor the window is on), `ImPlatform_SetAlwaysOnTop()`,
-  `ImPlatform_SetWindowIcon()` from RGBA pixels. Demo `--window-test`.
+  `ImPlatform_SetWindowIcon()` from RGBA pixels, `ImPlatform_SetWindowTitle()`, and the placement of the client area
+  with `ImPlatform_GetWindowRect()` / `ImPlatform_SetWindowRect()` (to save and restore it). Demo `--window-test`.
 - **System theme**: `ImPlatform_GetSystemTheme()` gives the user's light or dark mode on Windows, macOS and Linux
   (the settings portal).
 - **Clipboard images**: `ImPlatform_SetClipboardImage()`, `ImPlatform_GetClipboardImageSize()`,

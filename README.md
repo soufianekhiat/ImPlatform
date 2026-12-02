@@ -522,10 +522,17 @@ if (ImGui::IsMouseDragging(ImGuiMouseButton_Left) && !ImGui::IsWindowHovered(ImG
 #### Window State, System Theme, Clipboard Images
 
 ```cpp
-// When IMPLATFORM_APP_SUPPORT_WINDOW_STATE is enabled (Win32, GLFW, SDL2, SDL3; not the web build)
-ImPlatform_SetFullscreen(!ImPlatform_IsFullscreen());   // borderless, on the monitor the window is on
+// When IMPLATFORM_APP_SUPPORT_WINDOW_STATE is enabled (Win32, GLFW, SDL2, SDL3, Cocoa; not the web build)
+ImPlatform_SetFullscreen(!ImPlatform_IsFullscreen());   // borderless, on the monitor the window is on (Cocoa: its own fullscreen space)
 ImPlatform_SetAlwaysOnTop(true);
-ImPlatform_SetWindowIcon(rgba, 32, 32);                 // RGBA8, rows top-down
+ImPlatform_SetWindowIcon(rgba, 32, 32);                 // RGBA8, rows top-down (Cocoa: the Dock icon)
+ImPlatform_SetWindowTitle("Untitled - MyApp");          // UTF-8
+
+// Placement: the client area in screen coordinates, those of ImGui::GetPlatformIO().Monitors.
+// Save it while the window is neither maximized nor fullscreen, give it back at the next start.
+int x, y, w, h;
+ImPlatform_GetWindowRect(&x, &y, &w, &h);
+ImPlatform_SetWindowRect(x, y, w, h);                   // Wayland: the size only, it gives windows no position
 
 // The user's light or dark mode: Windows, macOS, Linux; Unknown where the system does not tell
 if (ImPlatform_GetSystemTheme() == ImPlatform_SystemTheme_Dark)

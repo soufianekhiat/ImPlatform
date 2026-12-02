@@ -353,6 +353,37 @@ IMPLATFORM_API bool ImPlatform_SetWindowIcon(const unsigned char* rgba, int widt
 #endif
     return true;
 }
+
+IMPLATFORM_API void ImPlatform_SetWindowTitle(const char* title)
+{
+    if (g_AppData.pWindow && title)
+        glfwSetWindowTitle(g_AppData.pWindow, title);
+}
+
+IMPLATFORM_API void ImPlatform_GetWindowRect(int* x, int* y, int* width, int* height)
+{
+    int r[4] = {};
+    if (g_AppData.pWindow)
+    {
+        glfwGetWindowPos(g_AppData.pWindow, &r[0], &r[1]);      // Reports an error on Wayland, and leaves 0
+        glfwGetWindowSize(g_AppData.pWindow, &r[2], &r[3]);
+    }
+    if (x) *x = r[0];
+    if (y) *y = r[1];
+    if (width) *width = r[2];
+    if (height) *height = r[3];
+}
+
+IMPLATFORM_API void ImPlatform_SetWindowRect(int x, int y, int width, int height)
+{
+    if (!g_AppData.pWindow)
+        return;
+#if GLFW_VERSION_MAJOR > 3 || (GLFW_VERSION_MAJOR == 3 && GLFW_VERSION_MINOR >= 4)
+    if (glfwGetPlatform() != GLFW_PLATFORM_WAYLAND)
+#endif
+        glfwSetWindowPos(g_AppData.pWindow, x, y);
+    glfwSetWindowSize(g_AppData.pWindow, width, height);
+}
 #endif // IMPLATFORM_APP_SUPPORT_WINDOW_STATE
 
 // Internal API - Get DPI scale

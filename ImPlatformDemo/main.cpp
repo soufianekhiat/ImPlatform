@@ -2090,30 +2090,25 @@ static int ImPlatformDemo_DragOutTest()
 }
 
 // --window-test: the window goes fullscreen (larger than it was, ImPlatform_IsFullscreen) and comes back to its size;
-// always on top and the icon are set, and the system theme is printed. Exit code: 0 pass, 1 fail, 2 without the calls.
+// it is moved and resized with ImPlatform_SetWindowRect and put back; always on top, the title and the icon are set, and
+// the system theme is printed. Exit code: 0 pass, 1 fail, 2 without the calls.
 #if IMPLATFORM_APP_SUPPORT_WINDOW_STATE
 #include <chrono>
 #include <thread>
-static void WindowTestSize( int* w, int* h )
+static void WindowTestRect( int* r )
 {
-	// Some window systems apply a change later: let their events through first
-	for ( int i = 0; i < 30; ++i )
+	// Some window systems apply a change later (Cocoa animates fullscreen): let their events through first
+#if IM_CURRENT_PLATFORM == IM_PLATFORM_APPLE
+	const int steps = 150;
+#else
+	const int steps = 30;
+#endif
+	for ( int i = 0; i < steps; ++i )
 	{
 		ImPlatform_PlatformEvents();
 		std::this_thread::sleep_for( std::chrono::milliseconds( 10 ) );
 	}
-#if IM_CURRENT_PLATFORM == IM_PLATFORM_WIN32
-	RECT rect = {};
-	GetClientRect( ImPlatform_App_GetHWND(), &rect );
-	*w = rect.right;
-	*h = rect.bottom;
-#elif IM_CURRENT_PLATFORM == IM_PLATFORM_GLFW
-	glfwGetWindowSize( ImPlatform_App_GetGLFWWindow(), w, h );
-#elif IM_CURRENT_PLATFORM == IM_PLATFORM_SDL2
-	SDL_GetWindowSize( ImPlatform_App_GetSDL2Window(), w, h );
-#else
-	SDL_GetWindowSize( ImPlatform_App_GetSDL3Window(), w, h );
-#endif
+	ImPlatform_GetWindowRect( &r[ 0 ], &r[ 1 ], &r[ 2 ], &r[ 3 ] );
 }
 #endif
 
@@ -2130,8 +2125,9 @@ static int ImPlatformDemo_WindowTest()
 		icon[ i * 4 + 2 ] = 0;
 		icon[ i * 4 + 3 ] = 255;
 	}
-	int w[ 3 ] = {}, h[ 3 ] = {};
-	WindowTestSize( &w[ 0 ], &h[ 0 ] );
+	int r[ 5 ][ 4 ] = {};	// x, y, width, height: at first, fullscreen, back, moved, put back
+	WindowTestRect( r[ 0 ] );
+	ImPlatform_SetWindowTitle( "ImPlatform window test" );
 	const bool icon_set = ImPlatform_SetWindowIcon( icon, 16, 16 );
 	ImPlatform_SetAlwaysOnTop( true );
 #if IM_CURRENT_PLATFORM == IM_PLATFORM_WIN32
@@ -2141,14 +2137,30 @@ static int ImPlatformDemo_WindowTest()
 #endif
 	ImPlatform_SetAlwaysOnTop( false );
 	ImPlatform_SetFullscreen( true );
-	WindowTestSize( &w[ 1 ], &h[ 1 ] );
+	WindowTestRect( r[ 1 ] );
 	const bool fullscreen = ImPlatform_IsFullscreen();
 	ImPlatform_SetFullscreen( false );
-	WindowTestSize( &w[ 2 ], &h[ 2 ] );
-	const bool ok = icon_set && on_top && fullscreen && !ImPlatform_IsFullscreen() && w[ 1 ] >= w[ 0 ] && h[ 1 ] >= h[ 0 ]
-					&& ( w[ 1 ] > w[ 0 ] || h[ 1 ] > h[ 0 ] ) && w[ 2 ] == w[ 0 ] && h[ 2 ] == h[ 0 ];
-	printf( ok ? "PASS\n" : "FAIL: icon %d, on top %d, fullscreen %d, %dx%d then %dx%d then %dx%d\n", (int)icon_set, (int)on_top, (int)fullscreen,
-			w[ 0 ], h[ 0 ], w[ 1 ], h[ 1 ], w[ 2 ], h[ 2 ] );
+	WindowTestRect( r[ 2 ] );
+	ImPlatform_SetWindowRect( r[ 0 ][ 0 ] + 20, r[ 0 ][ 1 ] + 30, r[ 0 ][ 2 ] - 100, r[ 0 ][ 3 ] - 50 );
+	WindowTestRect( r[ 3 ] );
+	ImPlatform_SetWindowRect( r[ 0 ][ 0 ], r[ 0 ][ 1 ], r[ 0 ][ 2 ], r[ 0 ][ 3 ] );
+	WindowTestRect( r[ 4 ] );
+	const bool sized = r[ 1 ][ 2 ] >= r[ 0 ][ 2 ] && r[ 1 ][ 3 ] >= r[ 0 ][ 3 ] && ( r[ 1 ][ 2 ] > r[ 0 ][ 2 ] || r[ 1 ][ 3 ] > r[ 0 ][ 3 ] )
+					   && r[ 2 ][ 2 ] == r[ 0 ][ 2 ] && r[ 2 ][ 3 ] == r[ 0 ][ 3 ];
+	// Wayland gives no position: only the sizes count where the first one reads 0, 0
+	const bool placed = ( r[ 0 ][ 0 ] == 0 && r[ 0 ][ 1 ] == 0 && r[ 3 ][ 0 ] == 0 && r[ 3 ][ 1 ] == 0 )
+						|| ( r[ 3 ][ 0 ] == r[ 0 ][ 0 ] + 20 && r[ 3 ][ 1 ] == r[ 0 ][ 1 ] + 30 && r[ 4 ][ 0 ] == r[ 0 ][ 0 ] && r[ 4 ][ 1 ] == r[ 0 ][ 1 ] );
+	const bool moved = placed && r[ 3 ][ 2 ] == r[ 0 ][ 2 ] - 100 && r[ 3 ][ 3 ] == r[ 0 ][ 3 ] - 50 && r[ 4 ][ 2 ] == r[ 0 ][ 2 ] && r[ 4 ][ 3 ] == r[ 0 ][ 3 ];
+	const bool ok = icon_set && on_top && fullscreen && !ImPlatform_IsFullscreen() && sized && moved;
+	if ( ok )
+		printf( "PASS\n" );
+	else
+	{
+		printf( "FAIL: icon %d, on top %d, fullscreen %d; window rects:", (int)icon_set, (int)on_top, (int)fullscreen );
+		for ( int i = 0; i < 5; ++i )
+			printf( " %d,%d %dx%d", r[ i ][ 0 ], r[ i ][ 1 ], r[ i ][ 2 ], r[ i ][ 3 ] );
+		printf( "\n" );
+	}
 	return ok ? 0 : 1;
 #else
 	printf( "SKIP: no window state calls on this platform\n" );
