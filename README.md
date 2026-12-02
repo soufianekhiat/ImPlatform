@@ -583,6 +583,12 @@ icc.resize(ImPlatform_GetDisplayColorProfile(NULL, 0));
 ImPlatform_GetDisplayColorProfile(icc.Data, icc.Size);
 ImPlatform_SetDisplayColorProfileCallback(OnProfileChanged, NULL);   // Another monitor, another profile
 
+// The monitor's luminances and the system's SDR white level (Windows: DXGI and the display configuration;
+// macOS: the EDR headroom; Linux: nothing known, false)
+ImPlatform_DisplayInfo display;
+if (ImPlatform_GetDisplayInfo(&display) && display.hdr)
+    printf("HDR, peak %.0f nits, SDR white %.0f nits\n", display.max_luminance, display.sdr_white_level);
+
 // The user's light or dark mode: Windows, macOS, Linux; Unknown where the system does not tell
 if (ImPlatform_GetSystemTheme() == ImPlatform_SystemTheme_Dark)
     ImGui::StyleColorsDark();

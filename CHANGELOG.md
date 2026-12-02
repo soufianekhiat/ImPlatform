@@ -5,6 +5,9 @@
 Changes since 2.0.0 (the `v2` branch), in progress on the `v3` branch.
 
 ### Added
+- `ImPlatform_GetDisplayInfo()`: whether the window's monitor is driven in HDR, its peak, full-frame and black
+  luminances, its primaries, the system's SDR white level and the current headroom (Windows: IDXGIOutput6 and the
+  display configuration; macOS: NSScreen's EDR values).
 - **Display color profile**: `ImPlatform_GetDisplayColorProfile()` returns the ICC profile of the main window's
   monitor (Windows ICM, macOS ColorSync, the X11 root window's `_ICC_PROFILE`, SDL's query on SDL2 and SDL3), and
   `ImPlatform_SetDisplayColorProfileCallback()` reports when it changes. Demo `--color-profile-test` and the Platform

@@ -33,6 +33,15 @@
     #include <objc/message.h>
     #include <objc/runtime.h>
     #include <time.h>
+    extern "C" void* objc_autoreleasePoolPush(void);
+    extern "C" void objc_autoreleasePoolPop(void* pool);
+    // Casts between CoreFoundation and Objective-C objects: the Metal configurations compile this file as
+    // Objective-C++ with ARC, which wants them marked
+    #if defined(__OBJC__) && __has_feature(objc_arc)
+        #define IMPLATFORM_BRIDGE __bridge
+    #else
+        #define IMPLATFORM_BRIDGE
+    #endif
 #else
     #define IMPLATFORM_NATIVE_MACOS 0
 #endif
@@ -1857,15 +1866,6 @@ IMPLATFORM_API bool ImPlatform_RevealInFileManager(const char* path)
 }
 
 #elif IMPLATFORM_APP_SUPPORT_FILE_DIALOG && IMPLATFORM_NATIVE_MACOS
-extern "C" void* objc_autoreleasePoolPush(void);
-extern "C" void objc_autoreleasePoolPop(void* pool);
-// Casts between CoreFoundation and Objective-C objects: the Metal configurations compile this file as Objective-C++
-// with ARC, which wants them marked
-#if defined(__OBJC__) && __has_feature(objc_arc)
-    #define IMPLATFORM_BRIDGE __bridge
-#else
-    #define IMPLATFORM_BRIDGE
-#endif
 
 static id ImPlatform_Mac_String(const char* utf8, int length)
 {
@@ -2510,3 +2510,147 @@ static void ImPlatform_ColorProfile_Pump()
     g_ColorProfileCallback(g_ColorProfileUserData);
 }
 #endif // IMPLATFORM_APP_SUPPORT_WINDOW_STATE
+
+// ============================================================================
+// Display information (HDR)
+// ============================================================================
+
+#if IMPLATFORM_APP_SUPPORT_WINDOW_STATE && defined(_WIN32)
+#include <dxgi1_6.h>    // The interfaces only: dxgi.dll is loaded at run time, the OpenGL and Vulkan builds do not link it
+
+// The SDR white level of the display path whose source is the given GDI device: SDRWhiteLevel is in units of 80 nits / 1000
+static float ImPlatform_Win32_SdrWhiteLevel(const wchar_t* device)
+{
+    UINT32 path_count = 0, mode_count = 0;
+    if (::GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &path_count, &mode_count) != ERROR_SUCCESS || path_count == 0)
+        return 0.0f;
+    ImVector<DISPLAYCONFIG_PATH_INFO> paths;
+    ImVector<DISPLAYCONFIG_MODE_INFO> modes;
+    paths.resize((int)path_count);
+    modes.resize((int)mode_count);
+    if (::QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &path_count, paths.Data, &mode_count, modes.Data, NULL) != ERROR_SUCCESS)
+        return 0.0f;
+    for (UINT32 i = 0; i < path_count; ++i)
+    {
+        DISPLAYCONFIG_SOURCE_DEVICE_NAME source = {};
+        source.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME;
+        source.header.size = sizeof(source);
+        source.header.adapterId = paths[i].sourceInfo.adapterId;
+        source.header.id = paths[i].sourceInfo.id;
+        if (::DisplayConfigGetDeviceInfo(&source.header) != ERROR_SUCCESS || wcscmp(source.viewGdiDeviceName, device) != 0)
+            continue;
+        DISPLAYCONFIG_SDR_WHITE_LEVEL white = {};
+        white.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL;
+        white.header.size = sizeof(white);
+        white.header.adapterId = paths[i].targetInfo.adapterId;
+        white.header.id = paths[i].targetInfo.id;
+        if (::DisplayConfigGetDeviceInfo(&white.header) == ERROR_SUCCESS)
+            return (float)white.SDRWhiteLevel * 80.0f / 1000.0f;
+    }
+    return 0.0f;
+}
+
+IMPLATFORM_API bool ImPlatform_GetDisplayInfo(ImPlatform_DisplayInfo* info)
+{
+    if (!info)
+        return false;
+    memset(info, 0, sizeof(*info));
+    HWND window = (HWND)ImPlatform_Native_MainWindow();
+    HMONITOR monitor = window ? ::MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST) : NULL;
+    MONITORINFOEXW monitor_info = {};
+    monitor_info.cbSize = sizeof(monitor_info);
+    if (!monitor || !::GetMonitorInfoW(monitor, (MONITORINFO*)&monitor_info))
+        return false;
+
+    // The DXGI output of that monitor
+    typedef HRESULT (WINAPI* CreateFactory)(REFIID, void**);
+    static HMODULE dxgi = ::LoadLibraryW(L"dxgi.dll");
+    const CreateFactory create = dxgi ? (CreateFactory)(void*)::GetProcAddress(dxgi, "CreateDXGIFactory1") : NULL;
+    IDXGIFactory1* factory = NULL;
+    bool found = false;
+    if (create && SUCCEEDED(create(__uuidof(IDXGIFactory1), (void**)&factory)))
+    {
+        IDXGIAdapter1* adapter = NULL;
+        for (UINT a = 0; !found && factory->EnumAdapters1(a, &adapter) != DXGI_ERROR_NOT_FOUND; ++a)
+        {
+            IDXGIOutput* output = NULL;
+            for (UINT o = 0; !found && adapter->EnumOutputs(o, &output) != DXGI_ERROR_NOT_FOUND; ++o)
+            {
+                IDXGIOutput6* output6 = NULL;
+                DXGI_OUTPUT_DESC1 desc = {};
+                if (SUCCEEDED(output->QueryInterface(__uuidof(IDXGIOutput6), (void**)&output6)) && SUCCEEDED(output6->GetDesc1(&desc)) &&
+                    desc.Monitor == monitor)
+                {
+                    found = true;
+                    info->hdr = desc.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020;
+                    info->max_luminance = desc.MaxLuminance;
+                    info->max_full_frame_luminance = desc.MaxFullFrameLuminance;
+                    info->min_luminance = desc.MinLuminance;
+                    const float primaries[8] = { desc.RedPrimary[0], desc.RedPrimary[1], desc.GreenPrimary[0], desc.GreenPrimary[1],
+                                                 desc.BluePrimary[0], desc.BluePrimary[1], desc.WhitePoint[0], desc.WhitePoint[1] };
+                    memcpy(info->primaries, primaries, sizeof(primaries));
+                }
+                if (output6)
+                    output6->Release();
+                output->Release();
+            }
+            adapter->Release();
+        }
+        factory->Release();
+    }
+    info->sdr_white_level = ImPlatform_Win32_SdrWhiteLevel(monitor_info.szDevice);
+    info->headroom = 1.0f;     // In SDR the system shows nothing above SDR white
+    if (info->hdr && info->sdr_white_level > 0.0f && info->max_luminance > 0.0f)
+        info->headroom = info->max_luminance / info->sdr_white_level;
+    return found || info->sdr_white_level > 0.0f;
+}
+
+#elif IMPLATFORM_APP_SUPPORT_WINDOW_STATE && IMPLATFORM_NATIVE_MACOS
+// The NSScreen of the display under the window's center; EDR values are relative to SDR white, whose nits macOS
+// does not tell
+IMPLATFORM_API bool ImPlatform_GetDisplayInfo(ImPlatform_DisplayInfo* info)
+{
+    if (!info)
+        return false;
+    memset(info, 0, sizeof(*info));
+    int x = 0, y = 0, w = 0, h = 0;
+    ImPlatform_GetWindowRect(&x, &y, &w, &h);
+    CGDirectDisplayID display = CGMainDisplayID();
+    uint32_t count = 0;
+    CGGetDisplaysWithPoint(CGPointMake(x + w * 0.5, y + h * 0.5), 1, &display, &count);
+    typedef id (*GetObject)(id, SEL);
+    typedef id (*GetObjectAt)(id, SEL, unsigned long);
+    typedef id (*GetForKey)(id, SEL, id);
+    void* pool = objc_autoreleasePoolPush();
+    id screens = ((GetObject)objc_msgSend)((id)objc_getClass("NSScreen"), sel_registerName("screens"));
+    const unsigned long screen_count = screens ? ((unsigned long (*)(id, SEL))objc_msgSend)(screens, sel_registerName("count")) : 0;
+    id key = (IMPLATFORM_BRIDGE id)CFSTR("NSScreenNumber");
+    bool found = false;
+    for (unsigned long i = 0; i < screen_count && !found; ++i)
+    {
+        id screen = ((GetObjectAt)objc_msgSend)(screens, sel_registerName("objectAtIndex:"), i);
+        id number = ((GetForKey)objc_msgSend)(((GetObject)objc_msgSend)(screen, sel_registerName("deviceDescription")), sel_registerName("objectForKey:"), key);
+        if (!number || ((unsigned (*)(id, SEL))objc_msgSend)(number, sel_registerName("unsignedIntValue")) != display)
+            continue;
+        found = true;
+        const SEL potential = sel_registerName("maximumPotentialExtendedDynamicRangeColorComponentValue");
+        const SEL current = sel_registerName("maximumExtendedDynamicRangeColorComponentValue");
+        if (((BOOL (*)(id, SEL, SEL))objc_msgSend)(screen, sel_registerName("respondsToSelector:"), potential))
+        {
+            const double edr_potential = ((double (*)(id, SEL))objc_msgSend)(screen, potential);
+            info->hdr = edr_potential > 1.0;
+            info->headroom = (float)((double (*)(id, SEL))objc_msgSend)(screen, current);
+        }
+    }
+    objc_autoreleasePoolPop(pool);
+    return found;
+}
+
+#elif IMPLATFORM_APP_SUPPORT_WINDOW_STATE
+IMPLATFORM_API bool ImPlatform_GetDisplayInfo(ImPlatform_DisplayInfo* info)
+{
+    if (info)
+        memset(info, 0, sizeof(*info));
+    return false;
+}
+#endif

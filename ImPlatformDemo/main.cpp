@@ -1778,6 +1778,12 @@ static void PlatformDemo()
 		}
 		ImGui::TextWrapped( "%s", description );
 		ImGui::Text( "Changes seen: %d", changes );
+		ImPlatform_DisplayInfo display;
+		if ( ImPlatform_GetDisplayInfo( &display ) )
+			ImGui::Text( "%s, peak %.0f nits (%.0f full frame), black %.4f, SDR white %.0f nits, headroom %.2f", display.hdr ? "HDR" : "SDR",
+						 display.max_luminance, display.max_full_frame_luminance, display.min_luminance, display.sdr_white_level, display.headroom );
+		else
+			ImGui::TextUnformatted( "No display information" );
 #endif
 #if IMPLATFORM_APP_SUPPORT_CURSOR
 		ImGui::SeparatorText( "Cursor" );
@@ -2803,6 +2809,11 @@ int main( int argc, char** argv )
 			return 2;
 		}
 		const bool ok = ImPlatform_GetDisplayColorProfile( icc.Data, icc.Size ) == icc.Size && DescribeColorProfile( icc.Data, icc.Size, description, sizeof( description ) );
+		ImPlatform_DisplayInfo display;
+		if ( ImPlatform_GetDisplayInfo( &display ) )
+			printf( "display: %s, peak %.0f nits (%.0f full frame), black %.4f, SDR white %.0f nits, headroom %.2f, white %.4f %.4f\n", display.hdr ? "HDR" : "SDR",
+					display.max_luminance, display.max_full_frame_luminance, display.min_luminance, display.sdr_white_level, display.headroom,
+					display.primaries[ 6 ], display.primaries[ 7 ] );
 		printf( "%s\n%s\n", description, ok ? "PASS" : "FAIL" );
 		return ok ? 0 : 1;
 	}

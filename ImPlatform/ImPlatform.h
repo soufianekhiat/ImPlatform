@@ -1617,6 +1617,23 @@ IMPLATFORM_API int ImPlatform_GetDisplayColorProfile(void* buffer, int buffer_si
 typedef void (*ImPlatform_ColorProfileCallback)(void* user_data);
 IMPLATFORM_API void ImPlatform_SetDisplayColorProfileCallback(ImPlatform_ColorProfileCallback callback, void* user_data);
 
+// What the system says of the monitor the main window is on. Luminances in nits (cd/m2); 0 where it is not known.
+typedef struct ImPlatform_DisplayInfo
+{
+    bool  hdr;                      // The system drives the monitor in HDR (Windows: HDR on; macOS: an EDR screen)
+    float max_luminance;            // Peak, on a small area
+    float max_full_frame_luminance; // Peak over the whole screen
+    float min_luminance;            // Black
+    float sdr_white_level;          // Where the system puts SDR white in HDR (Windows: "SDR content brightness")
+    float headroom;                 // How far above SDR white the display goes now (max_luminance / sdr_white_level, 1 in SDR;
+                                    // macOS: the current EDR headroom, which follows the brightness setting)
+    float primaries[8];             // Red, green, blue and white chromaticities, x y each
+} ImPlatform_DisplayInfo;
+
+// Windows: DXGI (IDXGIOutput6) and the display configuration's SDR white level; macOS: NSScreen's EDR values.
+// Returns false where nothing is known (Linux).
+IMPLATFORM_API bool ImPlatform_GetDisplayInfo(ImPlatform_DisplayInfo* info);
+
 // The window's client area: its top left corner on the screen and its size, in the window system's screen coordinates
 // (pixels on Windows and X11, points on macOS), those of Dear ImGui's monitors (ImGui::GetPlatformIO().Monitors). To save
 // the window's placement, read it while the window is neither maximized nor fullscreen.
