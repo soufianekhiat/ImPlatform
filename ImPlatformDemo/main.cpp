@@ -1507,6 +1507,12 @@ static int ImPlatformDemo_HdrTest()
 		{ "scRGB BT2390", ImPlatform_HdrOutput_scRGB, ImPlatform_DisplayMapper_BT2390, 100.0f, 500.0f, 1000.0f, { 0x4400, 0x4400, 0x4400 }, { 394.1666f, 394.1666f, 394.1666f } },
 		// Reinhard, peak 5 paper whites, white 2 peaks: x = 0.8 -> 0.8 (1 + 0.8 / 4) / 1.8 peaks = 266.67 nits
 		{ "scRGB Reinhard", ImPlatform_HdrOutput_scRGB, ImPlatform_DisplayMapper_Reinhard, 100.0f, 500.0f, 1000.0f, { 0x4400, 0x4400, 0x4400 }, { 266.6667f, 266.6667f, 266.6667f } },
+		// Uchimura's formula, maximum 5 paper whites: (4, 1, 0.25) -> (3.504755, 1, 0.25)
+		{ "scRGB Gran Turismo", ImPlatform_HdrOutput_scRGB, ImPlatform_DisplayMapper_GranTurismo, 100.0f, 500.0f, 0.0f, { 0x4400, 0x3C00, 0x3400 }, { 350.4755f, 100.0f, 25.0f } },
+		// The SDR curves with the peak at paper white, so their own result: Alwan's AgX and Hable, Narkowicz's ACES fit
+		{ "scRGB AgX", ImPlatform_HdrOutput_scRGB, ImPlatform_DisplayMapper_AgX, 100.0f, 100.0f, 0.0f, { 0x4400, 0x3C00, 0x3400 }, { 78.9312f, 56.9859f, 34.3326f } },
+		{ "scRGB Hable", ImPlatform_HdrOutput_scRGB, ImPlatform_DisplayMapper_Hable, 100.0f, 100.0f, 0.0f, { 0x4400, 0x3C00, 0x3400 }, { 95.9952f, 66.6844f, 27.4835f } },
+		{ "scRGB ACES fitted", ImPlatform_HdrOutput_scRGB, ImPlatform_DisplayMapper_ACESFitted, 100.0f, 100.0f, 0.0f, { 0x4400, 0x3C00, 0x3400 }, { 97.3417f, 80.3797f, 37.4111f } },
 	};
 	const ImVec4 clear( 0.5f, 0.5f, 0.5f, 1.0f );
 	int failures = 0;
@@ -2064,7 +2070,7 @@ static void PlatformDemo()
 		ImGui::SetNextItemWidth( ImPlatform_EmSize( 8.0f ) );
 		hdr_changed |= ImGui::Combo( "Output", (int*)&hdr.output, "Off\0Auto\0SDR\0HDR10\0scRGB\0" );
 		ImGui::SetNextItemWidth( ImPlatform_EmSize( 8.0f ) );
-		hdr_changed |= ImGui::Combo( "Display mapper", (int*)&hdr.display_mapper, "JP2499\0BT.2390\0Reinhard\0Clip\0" );
+		hdr_changed |= ImGui::Combo( "Display mapper", (int*)&hdr.display_mapper, "JP2499\0BT.2390\0Reinhard\0Clip\0Gran Turismo\0AgX\0Hable\0ACES fitted\0" );
 		ImGui::SetNextItemWidth( ImPlatform_EmSize( 8.0f ) );
 		hdr_changed |= ImGui::SliderFloat( "Paper white (nits, 0: system)", &hdr.paper_white, 0.0f, 500.0f, "%.0f" );
 		ImGui::SetNextItemWidth( ImPlatform_EmSize( 8.0f ) );

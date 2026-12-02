@@ -183,7 +183,7 @@ cbuffer HdrConstants : register(b0)
     float4 inset[3];
     float4 outset_inv[3];
     float4 tonescale;   // m, s, c, flare
-    float4 params;      // paper white, peak, output (2 SDR, 3 HDR10, 4 scRGB), mapper (0 JP2499, 1 BT2390, 2 Reinhard, 3 clip)
+    float4 params;      // paper white, peak, output (2 SDR, 3 HDR10, 4 scRGB), ImPlatform_DisplayMapper
     float4 clear_color;
     float4 mapping;     // content peak (nits), PQ of the content peak, PQ of the peak
 };
@@ -290,16 +290,83 @@ static const float3x3 rec709_to_rec2020 =
     0.0163916, 0.0880132, 0.8955950
 };
 
+// Uchimura 2017 (Gran Turismo), default shape: contrast 1, linear from 0.22 over 0.4 of the range, toe 1.33, no
+// pedestal; p is the maximum, in paper whites
+float3 gran_turismo(float3 x, float p)
+{
+    const float a = 1.0, m = 0.22, l = 0.4, c = 1.33;
+    float l0 = (p - m) * l / a;
+    float s0 = m + l0;
+    float s1 = m + a * l0;
+    float cp = -(a * p) / (p - s1) / p;
+    float3 w0 = 1.0 - smoothstep(0.0, m, x);
+    float3 w2 = step(s0, x);
+    float3 w1 = 1.0 - w0 - w2;
+    float3 toe = m * pow(abs(x / m), c);
+    float3 shoulder = p - (p - s1) * exp(cp * (x - s0));
+    float3 linear_part = m + a * (x - m);
+    return toe * w0 + linear_part * w1 + shoulder * w2;
+}
+
+// AgX with Alwan's default parameters: the SB2383 inset, log2 encoding over [-12.47393, 4.026069], Jed Smith's
+// sigmoid (pivot 0.606060571 -> 0.458656, slope 2.4, powers 1.5, the scales derived from them), identity outset
+static const float3x3 agx_inset =
+{
+    0.913500795, 0.044743624, 0.041755581,
+    0.080871882, 0.815474287, 0.103653831,
+    0.035939723, 0.034284604, 0.929775673
+};
+
+float3 agx(float3 c)
+{
+    float3 x = mul(agx_inset, max(c, 0.0));
+    x = saturate((log2(max(x, 1e-10)) + 12.47393) / (4.026069 + 12.47393));
+    const float px = 0.606060571;
+    float3 scale = x < px ? -0.522289216 : 0.790467949;
+    float3 X = 2.4 * (x - px) / scale;
+    float3 h = X / pow(1.0 + pow(abs(X), 1.5), 1.0 / 1.5);
+    return srgb_decode(saturate(h * scale + 0.458656));
+}
+
+// Hable 2010 as Alwan (colour-hdri) writes it, exposure bias 2, white 11.2
+float3 hable_curve(float3 x)
+{
+    const float A = 0.22, B = 0.3, C = 0.1, D = 0.2, E = 0.01, F = 0.3;
+    return (x * (A * x + C * B) + D * E) / (x * (A * x + B) + D * F) - E / F;
+}
+
+float3 hable(float3 c)
+{
+    return hable_curve(max(c, 0.0) * 2.0) / hable_curve(float3(11.2, 11.2, 11.2));
+}
+
+// Narkowicz 2015, fit of the ACES 1 RRT + sRGB ODT
+float3 aces_fitted(float3 x)
+{
+    x = max(x, 0.0);
+    return saturate(x * (2.51 * x + 0.03) / (x * (2.43 * x + 0.59) + 0.14));
+}
+
 // The display mapper: display-linear Rec.709 out, 1.0 = paper white
 float3 display_map(float3 scene)
 {
-    float3 display = min(scene, params.y / params.x);
-    if (params.w < 0.5)
+    float s = params.y / params.x;
+    int mapper = (int)(params.w + 0.5);
+    float3 display = min(scene, s);
+    if (mapper == 0)
         display = jp2499(scene);
-    else if (params.w < 1.5)
+    else if (mapper == 1)
         display = bt2390(scene);
-    else if (params.w < 2.5)
+    else if (mapper == 2)
         display = reinhard(scene);
+    else if (mapper == 4)
+        display = gran_turismo(max(scene, 0.0), s);
+    else if (mapper == 5)
+        display = agx(scene / s) * s;
+    else if (mapper == 6)
+        display = hable(scene / s) * s;
+    else if (mapper == 7)
+        display = aces_fitted(scene / s) * s;
     return display;
 }
 

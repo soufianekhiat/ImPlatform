@@ -1349,7 +1349,14 @@ typedef enum ImPlatform_DisplayMapper
                                             // unchanged below the knee, rolled off to the display's peak above it
     ImPlatform_DisplayMapper_Reinhard,      // Extended Reinhard on luminance: display-linear content, content_peak
                                             // mapped to the display's peak, everything compressed a little
-    ImPlatform_DisplayMapper_Clip           // Display-linear content, 1.0 = paper white, clipped at the peak
+    ImPlatform_DisplayMapper_Clip,          // Display-linear content, 1.0 = paper white, clipped at the peak
+    ImPlatform_DisplayMapper_GranTurismo,   // Uchimura's Gran Turismo curve: scene-linear content, linear section kept
+                                            // (0.18 stays at 0.18 paper white), shoulder up to the display's peak
+    // The SDR curves below map scene-linear content to [0, 1]; with HDR they run on content / s and give s times their
+    // result, s = peak / paper white, so their white reaches the peak and their dark part stays near the SDR one
+    ImPlatform_DisplayMapper_AgX,           // Troy Sobotka's AgX, the SB2383 base look (Alwan's default parameters)
+    ImPlatform_DisplayMapper_Hable,         // John Hable's filmic curve (Uncharted 2), exposure bias 2, white 11.2
+    ImPlatform_DisplayMapper_ACESFitted     // Krzysztof Narkowicz's fit of the ACES 1 RRT + ODT, per channel
 } ImPlatform_DisplayMapper;
 
 typedef struct ImPlatform_HdrDesc
