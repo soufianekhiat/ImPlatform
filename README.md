@@ -577,6 +577,12 @@ int x, y, w, h;
 ImPlatform_GetWindowRect(&x, &y, &w, &h);
 ImPlatform_SetWindowRect(x, y, w, h);                   // Wayland: the size only, it gives windows no position
 
+// The ICC profile of the window's monitor (calibration), the bytes of its .icc / .icm file
+ImVector<unsigned char> icc;
+icc.resize(ImPlatform_GetDisplayColorProfile(NULL, 0));
+ImPlatform_GetDisplayColorProfile(icc.Data, icc.Size);
+ImPlatform_SetDisplayColorProfileCallback(OnProfileChanged, NULL);   // Another monitor, another profile
+
 // The user's light or dark mode: Windows, macOS, Linux; Unknown where the system does not tell
 if (ImPlatform_GetSystemTheme() == ImPlatform_SystemTheme_Dark)
     ImGui::StyleColorsDark();

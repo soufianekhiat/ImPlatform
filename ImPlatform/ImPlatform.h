@@ -1606,6 +1606,17 @@ IMPLATFORM_API bool ImPlatform_SetWindowIcon(const unsigned char* rgba, int widt
 // The window's title, UTF-8.
 IMPLATFORM_API void ImPlatform_SetWindowTitle(const char* title);
 
+// The ICC profile of the monitor the main window is on: the content of its .icc / .icm file, as the system's color
+// management has it (Windows ICM, macOS ColorSync, the X11 root window's _ICC_PROFILE that colord sets; SDL's own
+// query on SDL2 and SDL3). Returns the profile's size and copies it when buffer_size is large enough (NULL first to
+// get the size); 0 when the system gives none (Wayland with GLFW).
+IMPLATFORM_API int ImPlatform_GetDisplayColorProfile(void* buffer, int buffer_size);
+
+// Called from ImPlatform_PlatformEvents when that profile changes: the window went to another monitor, or the user
+// chose another profile. It is checked once a second while a callback is set.
+typedef void (*ImPlatform_ColorProfileCallback)(void* user_data);
+IMPLATFORM_API void ImPlatform_SetDisplayColorProfileCallback(ImPlatform_ColorProfileCallback callback, void* user_data);
+
 // The window's client area: its top left corner on the screen and its size, in the window system's screen coordinates
 // (pixels on Windows and X11, points on macOS), those of Dear ImGui's monitors (ImGui::GetPlatformIO().Monitors). To save
 // the window's placement, read it while the window is neither maximized nor fullscreen.

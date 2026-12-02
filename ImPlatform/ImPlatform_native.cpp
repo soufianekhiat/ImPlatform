@@ -1350,9 +1350,15 @@ static bool ImPlatform_Native_WriteClipboardImage(const unsigned char* rgba, int
 #if IMPLATFORM_NATIVE_LINUX && IMPLATFORM_APP_SUPPORT_FILE_DIALOG
 static void ImPlatform_Portal_Pump();
 #endif
+#if IMPLATFORM_APP_SUPPORT_WINDOW_STATE
+static void ImPlatform_ColorProfile_Pump();
+#endif
 
 void ImPlatform_Native_Pump(void)
 {
+#if IMPLATFORM_APP_SUPPORT_WINDOW_STATE
+    ImPlatform_ColorProfile_Pump();
+#endif
 #if IMPLATFORM_NATIVE_LINUX && IMPLATFORM_APP_SUPPORT_FILE_DIALOG
     ImPlatform_Portal_Pump();
 #endif
@@ -2368,3 +2374,139 @@ IMPLATFORM_API bool ImPlatform_ShowFileDialog(ImPlatform_FileDialogType, const c
 IMPLATFORM_API bool ImPlatform_OpenURL(const char*) { return false; }
 IMPLATFORM_API bool ImPlatform_RevealInFileManager(const char*) { return false; }
 #endif
+
+// ============================================================================
+// Display color profile
+// ============================================================================
+
+#if IMPLATFORM_APP_SUPPORT_WINDOW_STATE
+// SDL2 has its profile query from 2.0.18
+#if defined(IM_CURRENT_PLATFORM) && IM_CURRENT_PLATFORM == IM_PLATFORM_SDL2
+    #if SDL_VERSION_ATLEAST(2, 0, 18)
+        #define IMPLATFORM_NATIVE_SDL_PROFILE 1
+    #endif
+#elif IMPLATFORM_NATIVE_SDL3
+    #define IMPLATFORM_NATIVE_SDL_PROFILE 1
+#endif
+#ifndef IMPLATFORM_NATIVE_SDL_PROFILE
+    #define IMPLATFORM_NATIVE_SDL_PROFILE 0
+#endif
+
+static bool ImPlatform_Native_ColorProfile(ImVector<unsigned char>* out)
+{
+    out->resize(0);
+#if IMPLATFORM_NATIVE_SDL_PROFILE
+#if IMPLATFORM_NATIVE_SDL3
+    SDL_Window* window = ImPlatform_App_GetSDL3Window();
+#else
+    SDL_Window* window = ImPlatform_App_GetSDL2Window();
+#endif
+    size_t size = 0;
+    void* data = window ? SDL_GetWindowICCProfile(window, &size) : NULL;
+    if (data && size > 0)
+    {
+        out->resize((int)size);
+        memcpy(out->Data, data, size);
+    }
+    SDL_free(data);
+#elif defined(_WIN32)
+    // The profile of the display device of the window's monitor, read from its file
+    HWND window = (HWND)ImPlatform_Native_MainWindow();
+    MONITORINFOEXW monitor = {};
+    monitor.cbSize = sizeof(monitor);
+    if (!window || !::GetMonitorInfoW(::MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST), (MONITORINFO*)&monitor))
+        return false;
+    HDC dc = ::CreateDCW(L"DISPLAY", monitor.szDevice, NULL, NULL);
+    wchar_t path[MAX_PATH];
+    DWORD length = MAX_PATH;
+    const bool found = dc && ::GetICMProfileW(dc, &length, path);
+    if (dc)
+        ::DeleteDC(dc);
+    HANDLE file = found ? ::CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL) : INVALID_HANDLE_VALUE;
+    if (file == INVALID_HANDLE_VALUE)
+        return false;
+    LARGE_INTEGER size = {};
+    DWORD read = 0;
+    if (::GetFileSizeEx(file, &size) && size.QuadPart > 0 && size.QuadPart < (1 << 26))
+    {
+        out->resize((int)size.QuadPart);
+        if (!::ReadFile(file, out->Data, (DWORD)size.QuadPart, &read, NULL) || read != (DWORD)size.QuadPart)
+            out->resize(0);
+    }
+    ::CloseHandle(file);
+#elif IMPLATFORM_NATIVE_MACOS
+    // The display under the window's center, in the global display coordinates the window's rectangle is in
+    int x = 0, y = 0, w = 0, h = 0;
+    ImPlatform_GetWindowRect(&x, &y, &w, &h);
+    CGDirectDisplayID display = CGMainDisplayID();
+    uint32_t count = 0;
+    CGGetDisplaysWithPoint(CGPointMake(x + w * 0.5, y + h * 0.5), 1, &display, &count);
+    CGColorSpaceRef space = CGDisplayCopyColorSpace(count > 0 ? display : CGMainDisplayID());
+    CFDataRef data = space ? CGColorSpaceCopyICCData(space) : NULL;
+    if (data && CFDataGetLength(data) > 0)
+    {
+        out->resize((int)CFDataGetLength(data));
+        memcpy(out->Data, CFDataGetBytePtr(data), (size_t)out->Size);
+    }
+    if (data)
+        CFRelease(data);
+    if (space)
+        CGColorSpaceRelease(space);
+#elif IMPLATFORM_NATIVE_X11
+    // The profile colord (or the desktop) puts on the root window: the first screen's
+    if (!ImPlatform_X11_Open())
+        return false;
+    ImPlatform_X11_Errors ignored;
+    const ImPlatform_XID atom = g_X.InternAtom(g_X.display, "_ICC_PROFILE", 1);    // Only if it exists
+    ImPlatform_XID type = 0;
+    int format = 0;
+    unsigned long items = 0, after = 0;
+    unsigned char* data = NULL;
+    if (atom && g_X.GetWindowProperty(g_X.display, g_X.RootOf(g_X.display), atom, 0, 1L << 24, 0, 0, &type, &format, &items, &after, &data) == 0 && data)
+    {
+        if (format == 8 && items > 0)
+        {
+            out->resize((int)items);
+            memcpy(out->Data, data, items);
+        }
+        g_X.Free(data);
+    }
+#endif
+    return out->Size > 0;
+}
+
+IMPLATFORM_API int ImPlatform_GetDisplayColorProfile(void* buffer, int buffer_size)
+{
+    ImVector<unsigned char> profile;
+    ImPlatform_Native_ColorProfile(&profile);
+    if (buffer && buffer_size >= profile.Size && profile.Size > 0)
+        memcpy(buffer, profile.Data, (size_t)profile.Size);
+    return profile.Size;
+}
+
+static ImPlatform_ColorProfileCallback g_ColorProfileCallback = NULL;
+static void* g_ColorProfileUserData = NULL;
+static ImVector<unsigned char> g_ColorProfile;     // The last one seen
+static double g_ColorProfileChecked = 0.0;
+
+IMPLATFORM_API void ImPlatform_SetDisplayColorProfileCallback(ImPlatform_ColorProfileCallback callback, void* user_data)
+{
+    g_ColorProfileCallback = callback;
+    g_ColorProfileUserData = user_data;
+    ImPlatform_Native_ColorProfile(&g_ColorProfile);
+    g_ColorProfileChecked = ImGui::GetCurrentContext() ? ImGui::GetTime() : 0.0;
+}
+
+static void ImPlatform_ColorProfile_Pump()
+{
+    if (!g_ColorProfileCallback || !ImGui::GetCurrentContext() || ImGui::GetTime() - g_ColorProfileChecked < 1.0)
+        return;
+    g_ColorProfileChecked = ImGui::GetTime();
+    ImVector<unsigned char> profile;
+    ImPlatform_Native_ColorProfile(&profile);
+    if (profile.Size == g_ColorProfile.Size && (profile.Size == 0 || memcmp(profile.Data, g_ColorProfile.Data, (size_t)profile.Size) == 0))
+        return;
+    g_ColorProfile.swap(profile);
+    g_ColorProfileCallback(g_ColorProfileUserData);
+}
+#endif // IMPLATFORM_APP_SUPPORT_WINDOW_STATE

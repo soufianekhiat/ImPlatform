@@ -5,6 +5,10 @@
 Changes since 2.0.0 (the `v2` branch), in progress on the `v3` branch.
 
 ### Added
+- **Display color profile**: `ImPlatform_GetDisplayColorProfile()` returns the ICC profile of the main window's
+  monitor (Windows ICM, macOS ColorSync, the X11 root window's `_ICC_PROFILE`, SDL's query on SDL2 and SDL3), and
+  `ImPlatform_SetDisplayColorProfileCallback()` reports when it changes. Demo `--color-profile-test` and the Platform
+  window (the profile's name, class and version).
 - `ImPlatform_OpenURL()` hands a URL or a file to the application the system gives it, and
   `ImPlatform_RevealInFileManager()` shows a file selected in Explorer, the Finder or the Linux file manager
   (org.freedesktop.FileManager1 over D-Bus, else its folder with xdg-open).

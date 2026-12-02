@@ -1703,6 +1703,43 @@ static void DialogResult( void*, const char* const* paths, int count )
 }
 #endif
 
+#if IMPLATFORM_APP_SUPPORT_WINDOW_STATE
+// What an ICC profile's header and description tell: the profile's class and color space, its version, and its name
+// (a 'desc' tag of version 2 or the first record of a 'mluc' of version 4). Returns false when it is not a profile.
+static bool DescribeColorProfile( const unsigned char* icc, int size, char* out, int out_size )
+{
+	const auto u32 = [ & ]( unsigned at ) { return at + 4 <= ( unsigned )size ? ( unsigned )icc[ at ] << 24 | ( unsigned )icc[ at + 1 ] << 16 | ( unsigned )icc[ at + 2 ] << 8 | icc[ at + 3 ] : 0u; };
+	const auto least = []( unsigned a, unsigned b ) { return a < b ? a : b; };
+	if ( size < 132 || memcmp( icc + 36, "acsp", 4 ) != 0 )
+		return false;
+	char name[ 128 ] = "";
+	for ( unsigned i = 0, tags = u32( 128 ); i < tags && 132 + i * 12 + 12 <= ( unsigned )size; ++i )
+	{
+		const unsigned at = u32( 132 + i * 12 + 4 ), length = u32( 132 + i * 12 + 8 );
+		if ( memcmp( icc + 132 + i * 12, "desc", 4 ) != 0 || at + length > ( unsigned )size || length < 12 )
+			continue;
+		if ( memcmp( icc + at, "desc", 4 ) == 0 )	// ASCII: count, then the text
+			snprintf( name, sizeof( name ), "%.*s", ( int )least( u32( at + 8 ), length - 12 ), ( const char* )icc + at + 12 );
+		else if ( memcmp( icc + at, "mluc", 4 ) == 0 && length >= 28 )	// UTF-16BE: the first record, ASCII kept
+		{
+			const unsigned chars = least( u32( at + 20 ) / 2, ( unsigned )sizeof( name ) - 1 ), from = u32( at + 24 );
+			unsigned n = 0;
+			for ( unsigned c = 0; c < chars && at + from + c * 2 + 1 < ( unsigned )size; ++c )
+				if ( icc[ at + from + c * 2 ] == 0 && icc[ at + from + c * 2 + 1 ] >= 32 )
+					name[ n++ ] = ( char )icc[ at + from + c * 2 + 1 ];
+			name[ n ] = 0;
+		}
+	}
+	snprintf( out, ( size_t )out_size, "\"%s\", %.4s %.4s, version %d.%d, %d bytes", name, ( const char* )icc + 12, ( const char* )icc + 16, icc[ 8 ], icc[ 9 ] >> 4, size );
+	return true;
+}
+
+static void DisplayProfileChanged( void* changes )
+{
+	++*( int* )changes;
+}
+#endif
+
 static void PlatformDemo()
 {
 	static bool vsync = true;
@@ -1721,6 +1758,27 @@ static void PlatformDemo()
 		if ( ImGui::SliderFloat( "Max frame rate (0: none)", &max_fps, 0.0f, 240.0f, "%.0f" ) )
 			ImPlatform_SetMaxFrameRate( max_fps );
 		ImGui::Text( "%.1f frames per second", ImGui::GetIO().Framerate );
+#if IMPLATFORM_APP_SUPPORT_WINDOW_STATE
+		ImGui::SeparatorText( "Display color profile" );
+		static int changes = -1;
+		static char description[ 256 ] = "";
+		if ( changes < 0 )
+		{
+			changes = 0;
+			ImPlatform_SetDisplayColorProfileCallback( DisplayProfileChanged, &changes );
+		}
+		static int described = -1;
+		if ( described != changes )
+		{
+			described = changes;
+			ImVector<unsigned char> icc;
+			icc.resize( ImPlatform_GetDisplayColorProfile( NULL, 0 ) );
+			if ( icc.Size == 0 || ImPlatform_GetDisplayColorProfile( icc.Data, icc.Size ) != icc.Size || !DescribeColorProfile( icc.Data, icc.Size, description, sizeof( description ) ) )
+				snprintf( description, sizeof( description ), "%s", icc.Size ? "(not an ICC profile)" : "(none)" );
+		}
+		ImGui::TextWrapped( "%s", description );
+		ImGui::Text( "Changes seen: %d", changes );
+#endif
 #if IMPLATFORM_APP_SUPPORT_CURSOR
 		ImGui::SeparatorText( "Cursor" );
 		static ImPlatform_Cursor crosshair = CreateCrosshairCursor();
@@ -2730,6 +2788,25 @@ int main( int argc, char** argv )
 	if ( argc > 1 && strcmp( argv[ 1 ], "--window-test" ) == 0 )
 		return ImPlatformDemo_WindowTest();
 #ifndef __EMSCRIPTEN__
+#if IMPLATFORM_APP_SUPPORT_WINDOW_STATE
+	// --color-profile-test: the ICC profile of the window's monitor is read and its header checked. Exit code: 0 a
+	// profile, 1 not one, 2 the system gives none
+	if ( argc > 1 && strcmp( argv[ 1 ], "--color-profile-test" ) == 0 )
+	{
+		ImPlatform_PlatformEvents();
+		ImVector<unsigned char> icc;
+		icc.resize( ImPlatform_GetDisplayColorProfile( NULL, 0 ) );
+		char description[ 256 ] = "";
+		if ( icc.Size == 0 )
+		{
+			printf( "SKIP: no display color profile\n" );
+			return 2;
+		}
+		const bool ok = ImPlatform_GetDisplayColorProfile( icc.Data, icc.Size ) == icc.Size && DescribeColorProfile( icc.Data, icc.Size, description, sizeof( description ) );
+		printf( "%s\n%s\n", description, ok ? "PASS" : "FAIL" );
+		return ok ? 0 : 1;
+	}
+#endif
 #if IMPLATFORM_APP_SUPPORT_FILE_DIALOG
 	if ( argc > 1 && strcmp( argv[ 1 ], "--file-dialog-test" ) == 0 )
 		return ImPlatformDemo_FileDialogTest();
