@@ -1907,19 +1907,31 @@ static bool DescribeColorProfile( const unsigned char* icc, int size, char* out,
 }
 
 #if IMPLATFORM_GFX_SUPPORT_HDR && IMPLATFORM_GFX_SUPPORT_SHADER_PARTS
-// The HDR sample of the Platform window: a ramp of scene values from 1/16 to 64 in four hues drawn into the content
-// plane, and the same rectangle made transparent in the UI plane (an opaque draw of zeros) so the content shows there
-static ImPlatform_ShaderProgram g_HdrRamp[ 2 ] = {};	// The ramp, the hole
-static ImVec4 g_HdrRampRect;
-
-static bool CreateHdrRamp()
+// The HDR samples: content drawn into the content plane, and the same rectangle made transparent in the UI plane (an
+// opaque draw of zeros) so the content shows there. Content: a ramp of scene values from 1/16 to 64 in four hues, or
+// a white of 1000, which every tonemap takes to the peak.
+enum HdrContent { HdrContent_Ramp, HdrContent_Hole, HdrContent_PeakWhite, HdrContent_Count };
+static ImPlatform_ShaderProgram g_HdrPrograms[ HdrContent_Count ] = {};
+struct HdrDraw
 {
-	for ( int i = 0; i < 2; i++ )
+	ImVec4 rect;	// Pixels of the main viewport
+	HdrContent content;
+};
+static HdrDraw g_HdrDraws[ 2 ];		// The Platform window's ramp, the peak white window's square
+
+static ImPlatform_HdrDesc g_DemoHdr = { ImPlatform_HdrOutput_Off, ImPlatform_Tonemap_JP2499, 0.0f, 0.0f };	// The Platform window's settings
+
+static bool CreateHdrPrograms()
+{
+	static const char* const defines[ HdrContent_Count ] = { "MODE=0", "MODE=1", "MODE=2" };
+	for ( int i = 0; i < HdrContent_Count; i++ )
 	{
 		ImPlatform_ShaderParts parts = {};
-		parts.defines = i ? "HOLE=1" : "HOLE=0";
-		parts.ps_body = "#if HOLE\n"
+		parts.defines = defines[ i ];
+		parts.ps_body = "#if MODE == 1\n"
 						"        col_out = float4(0.0, 0.0, 0.0, 0.0);\n"
+						"#elif MODE == 2\n"
+						"        col_out = float4(1000.0, 1000.0, 1000.0, 1.0);\n"
 						"#else\n"
 						"        float band = floor(v.uv.y * 4.0);\n"
 						"        float3 hue = band < 1.0 ? float3(1.0, 1.0, 1.0) : band < 2.0 ? float3(1.0, 0.2, 0.1) : band < 3.0 ? float3(0.2, 1.0, 0.2) : float3(0.15, 0.3, 1.0);\n"
@@ -1927,22 +1939,58 @@ static bool CreateHdrRamp()
 						"#endif\n";
 		ImPlatform_Shader vs = ImPlatform_CreateShaderFromParts( &parts, ImPlatform_ShaderStage_Vertex );
 		ImPlatform_Shader ps = ImPlatform_CreateShaderFromParts( &parts, ImPlatform_ShaderStage_Fragment );
-		g_HdrRamp[ i ] = vs && ps ? ImPlatform_CreateShaderProgram( vs, ps ) : NULL;
-		if ( !g_HdrRamp[ i ] )
+		g_HdrPrograms[ i ] = vs && ps ? ImPlatform_CreateShaderProgram( vs, ps ) : NULL;
+		if ( !g_HdrPrograms[ i ] )
 			return false;
-		ImPlatform_SetShaderProgramBlendPreset( g_HdrRamp[ i ], ImPlatform_BlendPreset_Opaque );
+		ImPlatform_SetShaderProgramBlendPreset( g_HdrPrograms[ i ], ImPlatform_BlendPreset_Opaque );
 	}
 	return true;
 }
 
-static void DrawHdrRamp( const ImDrawList*, const ImDrawCmd* )
+static void DrawHdrContent( const ImDrawList*, const ImDrawCmd* cmd )
 {
-	ImPlatform_DrawQuadNow( g_HdrRamp[ 1 ], g_HdrRampRect, ImVec4( 0.0f, 0.0f, 1.0f, 1.0f ) );
+	const HdrDraw* draw = (const HdrDraw*)cmd->UserCallbackData;
+	ImPlatform_DrawQuadNow( g_HdrPrograms[ HdrContent_Hole ], draw->rect, ImVec4( 0.0f, 0.0f, 1.0f, 1.0f ) );
 	if ( ImPlatform_PushRenderTarget( ImPlatform_GetHdrContentTarget(), false ) )
 	{
-		ImPlatform_DrawQuadNow( g_HdrRamp[ 0 ], g_HdrRampRect, ImVec4( 0.0f, 0.0f, 1.0f, 1.0f ) );
+		ImPlatform_DrawQuadNow( g_HdrPrograms[ draw->content ], draw->rect, ImVec4( 0.0f, 0.0f, 1.0f, 1.0f ) );
 		ImPlatform_PopRenderTarget();
 	}
+}
+
+// HDR content of `size` at the cursor of the current window, when HDR runs and the window is in the main viewport
+static void AddHdrContent( HdrDraw* draw, HdrContent content, ImVec2 size )
+{
+	static bool ready = CreateHdrPrograms();
+	const ImVec2 pos = ImGui::GetCursorScreenPos();
+	ImGui::Dummy( size );
+	if ( !ready || ImPlatform_GetHdrOutput( NULL, NULL ) == ImPlatform_HdrOutput_Off || ImGui::GetWindowViewport() != ImGui::GetMainViewport() )
+		return;
+	const ImVec2 origin = ImGui::GetMainViewport()->Pos;
+	const ImVec2 scale = ImGui::GetIO().DisplayFramebufferScale;
+	draw->rect = ImVec4( ( pos.x - origin.x ) * scale.x, ( pos.y - origin.y ) * scale.y, ( pos.x + size.x - origin.x ) * scale.x, ( pos.y + size.y - origin.y ) * scale.y );
+	draw->content = content;
+	ImGui::GetWindowDrawList()->AddCallback( DrawHdrContent, draw );
+	ImGui::GetWindowDrawList()->AddCallback( ImDrawCallback_ResetRenderState, NULL );
+}
+
+// A small window at the bottom right of the main viewport while HDR runs: black, with a square of peak white
+static void HdrPeakWhiteWindow()
+{
+	if ( ImPlatform_GetHdrOutput( NULL, NULL ) == ImPlatform_HdrOutput_Off )
+		return;
+	const ImGuiViewport* viewport = ImGui::GetMainViewport();
+	const float margin = ImPlatform_EmSize( 1.0f );
+	ImGui::SetNextWindowPos( ImVec2( viewport->WorkPos.x + viewport->WorkSize.x - margin, viewport->WorkPos.y + viewport->WorkSize.y - margin ), ImGuiCond_Always, ImVec2( 1.0f, 1.0f ) );
+	ImGui::SetNextWindowViewport( viewport->ID );
+	ImGui::PushStyleColor( ImGuiCol_WindowBg, IM_COL32( 0, 0, 0, 255 ) );
+	ImGui::PushStyleVar( ImGuiStyleVar_WindowPadding, ImVec2( ImPlatform_EmSize( 2.0f ), ImPlatform_EmSize( 2.0f ) ) );
+	if ( ImGui::Begin( "HDR peak white", NULL, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoSavedSettings
+						| ImGuiWindowFlags_NoDocking | ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoNav ) )
+		AddHdrContent( &g_HdrDraws[ 1 ], HdrContent_PeakWhite, ImPlatform_EmToVec2( 6.0f, 6.0f ) );
+	ImGui::End();
+	ImGui::PopStyleVar();
+	ImGui::PopStyleColor();
 }
 #endif
 
@@ -1999,7 +2047,7 @@ static void PlatformDemo()
 #endif
 #if IMPLATFORM_GFX_SUPPORT_HDR
 		ImGui::SeparatorText( "HDR output" );
-		static ImPlatform_HdrDesc hdr = { ImPlatform_HdrOutput_Off, ImPlatform_Tonemap_JP2499, 0.0f, 0.0f };
+		ImPlatform_HdrDesc& hdr = g_DemoHdr;
 		bool hdr_changed = false;
 		ImGui::SetNextItemWidth( ImPlatform_EmSize( 8.0f ) );
 		hdr_changed |= ImGui::Combo( "Output", (int*)&hdr.output, "Off\0Auto\0SDR\0HDR10\0scRGB\0" );
@@ -2016,19 +2064,8 @@ static void PlatformDemo()
 		static const char* const outputs[] = { "Off", "Auto", "SDR", "HDR10", "scRGB" };
 		ImGui::Text( "Running: %s, paper white %.0f nits, peak %.0f nits", outputs[ running ], paper_white, peak );
 #if IMPLATFORM_GFX_SUPPORT_SHADER_PARTS
-		static bool ramp_ready = CreateHdrRamp();
-		if ( running != ImPlatform_HdrOutput_Off && ramp_ready && ImGui::GetWindowViewport() == ImGui::GetMainViewport() )
-		{
-			// Scene values 1/16 to 64 from left to right: the content plane, seen through the UI
-			const ImVec2 size( ImGui::GetContentRegionAvail().x, ImPlatform_EmSize( 4.0f ) );
-			const ImVec2 pos = ImGui::GetCursorScreenPos();
-			const ImVec2 origin = ImGui::GetMainViewport()->Pos;
-			const ImVec2 scale = ImGui::GetIO().DisplayFramebufferScale;
-			g_HdrRampRect = ImVec4( ( pos.x - origin.x ) * scale.x, ( pos.y - origin.y ) * scale.y, ( pos.x + size.x - origin.x ) * scale.x, ( pos.y + size.y - origin.y ) * scale.y );
-			ImGui::Dummy( size );
-			ImGui::GetWindowDrawList()->AddCallback( DrawHdrRamp, NULL );
-			ImGui::GetWindowDrawList()->AddCallback( ImDrawCallback_ResetRenderState, NULL );
-		}
+		if ( running != ImPlatform_HdrOutput_Off )		// Scene values 1/16 to 64 from left to right: the content plane, seen through the UI
+			AddHdrContent( &g_HdrDraws[ 0 ], HdrContent_Ramp, ImVec2( ImGui::GetContentRegionAvail().x, ImPlatform_EmSize( 4.0f ) ) );
 #endif
 #endif
 #if IMPLATFORM_APP_SUPPORT_CURSOR
@@ -3019,6 +3056,18 @@ int main( int argc, char** argv )
 		return 1;
 	}
 	bGood = ImPlatform_InitGfx();
+#if IMPLATFORM_GFX_SUPPORT_HDR && IMPLATFORM_GFX_SUPPORT_SHADER_PARTS
+	// --hdr [auto|sdr|hdr10|scrgb]: starts with HDR output (Auto by default)
+	if ( argc > 1 && strcmp( argv[ 1 ], "--hdr" ) == 0 )
+	{
+		static const char* const names[] = { "off", "auto", "sdr", "hdr10", "scrgb" };
+		g_DemoHdr = ImPlatform_HdrDesc_Default();
+		for ( int i = 0; i < (int)IM_COUNTOF( names ) && argc > 2; i++ )
+			if ( strcmp( argv[ 2 ], names[ i ] ) == 0 )
+				g_DemoHdr.output = (ImPlatform_HdrOutput)i;
+		ImPlatform_SetHdr( &g_DemoHdr );
+	}
+#endif
 	if ( !bGood )
 	{
 		fprintf( stderr, "ImPlatform: Cannot initialize graphics.\n" );
@@ -3428,6 +3477,9 @@ int main( int argc, char** argv )
 		{
 			GestureDemo();
 			PlatformDemo();
+#if IMPLATFORM_GFX_SUPPORT_HDR && IMPLATFORM_GFX_SUPPORT_SHADER_PARTS
+			HdrPeakWhiteWindow();
+#endif
 		}
 #ifndef __EMSCRIPTEN__
 		if ( windowLifeTest )

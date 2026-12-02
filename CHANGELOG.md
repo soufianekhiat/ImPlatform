@@ -10,7 +10,8 @@ Changes since 2.0.0 (the `v2` branch), in progress on the `v3` branch.
   that tonemaps the content (JP2499 by default, or clip), keeps the UI's SDR pixels at paper white and encodes HDR10,
   scRGB or SDR. Auto picks HDR10 on an HDR display or one nothing is known of; paper white and peak come from the
   system (200 / 1000 nits otherwise). `ImPlatform_GetHdrOutput()`, `ImPlatform_CopyHdrOutput()`; demo `--hdr-test`
-  and an HDR section with a ramp in the Platform window.
+  an HDR section with a ramp in the Platform window, a peak white square in a black window at the bottom right, and
+  `--hdr [auto|sdr|hdr10|scrgb]` to start with HDR output.
 - `ImPlatform_GetDisplayInfo()`: whether the window's monitor is driven in HDR, its peak, full-frame and black
   luminances, its primaries, the system's SDR white level and the current headroom (Windows: IDXGIOutput6 and the
   display configuration; macOS: NSScreen's EDR values).

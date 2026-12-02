@@ -469,7 +469,8 @@ The UI plane is opaque under Dear ImGui's windows: content shows where nothing o
 `Opaque` blend preset). JP2499 is Juan Pablo Zambrano's picture formation with its default controls; the pass matches
 Alwan's implementation. Secondary viewports stay SDR, which the system shows at its SDR white level.
 `ImPlatformDemo --hdr-test` reads the final pass back for SDR, scRGB and HDR10 and checks JP2499; the Platform window has
-the settings and a ramp of scene values from 1/16 to 64.
+the settings and a ramp of scene values from 1/16 to 64; while HDR runs a small black window at the bottom right shows
+a square of peak white. `ImPlatformDemo --hdr [auto|sdr|hdr10|scrgb]` starts with HDR output.
 
 #### Pen and Touch Input
 
