@@ -5,6 +5,10 @@
 Changes since 2.0.0 (the `v2` branch), in progress on the `v3` branch.
 
 ### Added
+- **Frame pacing**: `ImPlatform_SetIdleTimeout()` makes `ImPlatform_PlatformEvents()` wait for the next event once
+  nothing happened for three frames (Win32, GLFW, SDL2, SDL3, Cocoa), `ImPlatform_WakeUp()` ends the wait from any
+  thread, `ImPlatform_SetMaxFrameRate()` caps the frame rate, and `ImPlatform_SetVSync()` turns presentation sync off
+  and on on every graphics backend. Demo `--idle-test`, `--vsync-test`.
 - `ImPlatform_QueueRenderPassClearRects()`: pixel rectangles of the next render pass target cleared to transparent
   before its draw data, to reuse part of a target, on every backend.
 - **Blending of custom shader programs** on every backend: by name with `ImPlatform_SetShaderProgramBlendPreset()`

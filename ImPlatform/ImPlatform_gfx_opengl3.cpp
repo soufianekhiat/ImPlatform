@@ -871,6 +871,26 @@ IMPLATFORM_API void ImPlatform_GfxViewportPost(void)
 }
 #endif
 
+// The swap interval of the main window's context, current between frames.
+IMPLATFORM_API bool ImPlatform_SetVSync(bool vsync)
+{
+#if defined(IM_CURRENT_PLATFORM) && (IM_CURRENT_PLATFORM == IM_PLATFORM_WIN32)
+    typedef BOOL (WINAPI* ImPlatform_wglSwapIntervalEXT)(int);
+    const ImPlatform_wglSwapIntervalEXT swap_interval = (ImPlatform_wglSwapIntervalEXT)(void*)wglGetProcAddress("wglSwapIntervalEXT");
+    return swap_interval && swap_interval(vsync ? 1 : 0);
+#elif defined(IM_CURRENT_PLATFORM) && (IM_CURRENT_PLATFORM == IM_PLATFORM_GLFW)
+    glfwSwapInterval(vsync ? 1 : 0);
+    return true;
+#elif defined(IM_CURRENT_PLATFORM) && (IM_CURRENT_PLATFORM == IM_PLATFORM_SDL2)
+    return SDL_GL_SetSwapInterval(vsync ? 1 : 0) == 0;
+#elif defined(IM_CURRENT_PLATFORM) && (IM_CURRENT_PLATFORM == IM_PLATFORM_SDL3)
+    return SDL_GL_SetSwapInterval(vsync ? 1 : 0);
+#else
+    (void)vsync;
+    return false;
+#endif
+}
+
 // ImPlatform API - GfxAPISwapBuffer
 IMPLATFORM_API bool ImPlatform_GfxAPISwapBuffer(void)
 {

@@ -199,7 +199,19 @@ IMPLATFORM_API void ImPlatform_SetLiveResizeCallback(void (*)(void*), void*) {} 
 
 IMPLATFORM_API bool ImPlatform_PlatformEvents(void)
 {
-    glfwPollEvents();
+    // GLFW does not tell whether there were events: a wait that ended early counts as one.
+    // shortcut: the frames after a wait poll and count as quiet even with events; enough to settle, as the wait follows.
+    const double wait = ImPlatform_Pacing_Begin();
+    bool events = false;
+    if (wait >= 0.0)
+    {
+        const double start = glfwGetTime();
+        glfwWaitEventsTimeout(wait);
+        events = glfwGetTime() - start < wait * 0.9;
+    }
+    else
+        glfwPollEvents();
+    ImPlatform_Pacing_End(events);
     ImPlatform_Native_Pump();
 
 #ifndef __EMSCRIPTEN__
@@ -256,6 +268,13 @@ IMPLATFORM_API bool ImPlatform_PlatformEvents(void)
 #endif
 
     return true;
+}
+
+// glfwPostEmptyEvent may be called from any thread.
+IMPLATFORM_API void ImPlatform_WakeUp(void)
+{
+    if (g_AppData.pWindow)
+        glfwPostEmptyEvent();
 }
 
 // ImPlatform API - PlatformNewFrame

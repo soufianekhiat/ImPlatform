@@ -1669,6 +1669,80 @@ static void GestureDemo()
 	ImGui::End();
 }
 
+// The "Platform" window: frame pacing (vsync, idle wait, frame rate limit).
+static void PlatformDemo()
+{
+	static bool vsync = true;
+	static float idle = 0.0f, max_fps = 0.0f;
+	ImGui::SetNextWindowPos( ImGui::GetMainViewport()->Pos + ImPlatform_EmToVec2( 2.0f, 4.0f ), ImGuiCond_FirstUseEver );
+	ImGui::SetNextWindowCollapsed( true, ImGuiCond_FirstUseEver );
+	if ( ImGui::Begin( "Platform", nullptr, ImGuiWindowFlags_AlwaysAutoResize ) )
+	{
+		ImGui::SeparatorText( "Frame pacing" );
+		if ( ImGui::Checkbox( "VSync", &vsync ) && !ImPlatform_SetVSync( vsync ) )
+			vsync = !vsync;
+		ImGui::SetNextItemWidth( ImPlatform_EmSize( 8.0f ) );
+		if ( ImGui::SliderFloat( "Idle timeout (s, 0: none)", &idle, 0.0f, 2.0f, "%.2f" ) )
+			ImPlatform_SetIdleTimeout( idle );
+		ImGui::SetNextItemWidth( ImPlatform_EmSize( 8.0f ) );
+		if ( ImGui::SliderFloat( "Max frame rate (0: none)", &max_fps, 0.0f, 240.0f, "%.0f" ) )
+			ImPlatform_SetMaxFrameRate( max_fps );
+		ImGui::Text( "%.1f frames per second", ImGui::GetIO().Framerate );
+	}
+	ImGui::End();
+}
+
+#ifndef __EMSCRIPTEN__
+#include <chrono>
+#include <thread>
+// --idle-test: the frame pacing of ImPlatform_PlatformEvents, without frames. 20 calls at 50 frames per second take
+// 0.4 s; with a 0.5 s idle timeout a call waits that long once the busy calls are over; with a 5 s one, a wake up from
+// another thread 0.3 s into the wait ends it. Exit code: 0 pass, 1 fail.
+static int ImPlatformDemo_IdleTest()
+{
+	using Clock = std::chrono::steady_clock;
+	const auto since = []( Clock::time_point t ) { return std::chrono::duration<double>( Clock::now() - t ).count(); };
+
+	ImPlatform_SetMaxFrameRate( 50.0f );
+	ImPlatform_PlatformEvents();
+	Clock::time_point start = Clock::now();
+	for ( int i = 0; i < 20; ++i )
+		ImPlatform_PlatformEvents();
+	const double capped = since( start );
+	ImPlatform_SetMaxFrameRate( 0.0f );
+
+	ImPlatform_SetIdleTimeout( 0.5f );
+	double longest = 0.0;
+	for ( int i = 0; i < 8; ++i )
+	{
+		start = Clock::now();
+		ImPlatform_PlatformEvents();
+		const double took = since( start );
+		longest = took > longest ? took : longest;
+	}
+
+	// The calls that do not wait are the busy ones (or ones with an event): the first that waits is the one woken up
+	ImPlatform_SetIdleTimeout( 5.0f );
+	double woken = 0.0;
+	std::thread waker;
+	for ( int i = 0; i < 8 && woken < 0.2; ++i )
+	{
+		if ( i == 3 )
+			waker = std::thread( [] { std::this_thread::sleep_for( std::chrono::milliseconds( 300 ) ); ImPlatform_WakeUp(); } );
+		start = Clock::now();
+		ImPlatform_PlatformEvents();
+		woken = since( start );
+	}
+	if ( waker.joinable() )
+		waker.join();
+	ImPlatform_SetIdleTimeout( 0.0f );
+
+	const bool ok = capped > 0.35 && capped < 1.0 && longest > 0.3 && longest < 1.0 && woken > 0.2 && woken < 1.5;
+	printf( "20 calls at 50 fps: %.3f s, longest idle call: %.3f s, woken call: %.3f s\n%s\n", capped, longest, woken, ok ? "PASS" : "FAIL" );
+	return ok ? 0 : 1;
+}
+#endif
+
 // --touch-test: two fingers that touch, move apart, turn and lift come out of ImPlatform_GetTouchPoints and
 // ImPlatform_ConsumeTouchGesture. On SDL2 and SDL3 they are finger events pushed on SDL's queue; on Win32 they are
 // given to the recognizer directly (a pointer message cannot be synthesized without injecting input into the desktop).
@@ -2282,7 +2356,13 @@ int main( int argc, char** argv )
 	const bool passTest = renderPassTest || shaderTest || samplerTest || directDrawTest || partsTest || texture3DTest || vertexInputsTest || blendTest
 						|| asyncTest || screenshotTest || bufferUpdateTest || meshStreamTest;	// Tests read back what a few frames rendered
 	int exitCode = 0;
+	// --vsync-test: 60 frames with vsync off, 60 with it on; the frame rates are printed. Exit code: 0 both ran, 2 vsync cannot be changed there.
+	const bool vsyncTest = argc > 1 && strcmp( argv[ 1 ], "--vsync-test" ) == 0;
 #ifndef __EMSCRIPTEN__
+	int vsyncFrame = 0;
+	bool vsyncCalls = true;
+	std::chrono::steady_clock::time_point vsyncStart;
+	double vsyncOff = 0.0;
 	int renderPassFrame = 0;
 	bool asyncCompiling = false;	// --shader-async-test: its frames are counted once its programs are ready
 #endif
@@ -2441,6 +2521,10 @@ int main( int argc, char** argv )
 		return ImPlatformDemo_ClipboardTest();
 	if ( argc > 1 && strcmp( argv[ 1 ], "--window-test" ) == 0 )
 		return ImPlatformDemo_WindowTest();
+#ifndef __EMSCRIPTEN__
+	if ( argc > 1 && strcmp( argv[ 1 ], "--idle-test" ) == 0 )
+		return ImPlatformDemo_IdleTest();
+#endif
 
 	// Create test textures using new Texture Creation API
 #ifdef IMGUI_HAS_TEXTURES
@@ -2508,7 +2592,7 @@ int main( int argc, char** argv )
 
 		// The self-tests read back what they render: they keep rendering when the window is occluded (screen off or
 		// locked), where presenting is skipped.
-		if ( !ImPlatform_GfxCheck() && !passTest )
+		if ( !ImPlatform_GfxCheck() && !passTest && !vsyncTest )
 		{
 			continue;
 		}
@@ -2778,7 +2862,10 @@ int main( int argc, char** argv )
 #endif // IMPLATFORM_GFX_SUPPORT_CUSTOM_SHADER
 
 		if ( !passTest )		// The tests read the frame back
+		{
 			GestureDemo();
+			PlatformDemo();
+		}
 #ifndef __EMSCRIPTEN__
 		if ( windowLifeTest )
 			WindowLifeDraw();
@@ -2834,6 +2921,26 @@ int main( int argc, char** argv )
 		t += ImGui::GetIO().DeltaTime;
 
 		ImPlatform_GfxAPISwapBuffer();
+#ifndef __EMSCRIPTEN__
+		if ( vsyncTest )
+		{
+			const auto now = std::chrono::steady_clock::now();
+			if ( ++vsyncFrame == 1 || vsyncFrame == 61 )
+			{
+				if ( vsyncFrame == 61 )
+					vsyncOff = std::chrono::duration<double>( now - vsyncStart ).count();
+				vsyncCalls = ImPlatform_SetVSync( vsyncFrame == 61 ) && vsyncCalls;
+				vsyncStart = now;
+			}
+			else if ( vsyncFrame == 121 )
+			{
+				const double on = std::chrono::duration<double>( now - vsyncStart ).count();
+				printf( "vsync off: %.0f fps, on: %.0f fps\n%s\n", 60.0 / vsyncOff, 60.0 / on, vsyncCalls ? "PASS" : "SKIP: the swap interval cannot be changed here" );
+				exitCode = vsyncCalls ? 0 : 2;
+				break;
+			}
+		}
+#endif
 #if defined( IMGUI_HAS_TEXTURES ) && !defined( __EMSCRIPTEN__ )
 		if ( passTest && !asyncCompiling && ++renderPassFrame == 3 )
 		{

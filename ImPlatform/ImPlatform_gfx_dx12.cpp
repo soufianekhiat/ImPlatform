@@ -631,6 +631,9 @@ IMPLATFORM_API void ImPlatform_GfxViewportPost(void)
 #endif
 
 // ImPlatform API - GfxAPISwapBuffer
+static bool g_VSync = true;
+IMPLATFORM_API bool ImPlatform_SetVSync(bool vsync) { g_VSync = vsync; return true; }
+
 IMPLATFORM_API bool ImPlatform_GfxAPISwapBuffer(void)
 {
     // The main viewport command list was submitted by ImPlatform_GfxAPIRender, secondary viewports by RenderPlatformWindowsDefault()
@@ -642,10 +645,9 @@ IMPLATFORM_API bool ImPlatform_GfxAPISwapBuffer(void)
     g_CurrentFrameCtx = NULL;
 
     // Present
-    HRESULT hr = g_GfxData.pSwapChain->Present(1, 0); // Present with vsync
-    //HRESULT hr = g_GfxData.pSwapChain->Present(0, g_GfxData.bSwapChainTearingSupport ? DXGI_PRESENT_ALLOW_TEARING : 0); // Present without vsync
-    g_GfxData.bSwapChainOccluded = (hr == DXGI_STATUS_OCCLUDED);
-    g_GfxData.uFrameIndex++;
+    HRESULT hr = g_VSync ? g_GfxData.pSwapChain->Present(1, 0)
+                         : g_GfxData.pSwapChain->Present(0, g_GfxData.bSwapChainTearingSupport ? DXGI_PRESENT_ALLOW_TEARING : 0);
+    g_GfxData.bSwapChainOccluded = (hr == DXGI_STATUS_OCCLUDED);    g_GfxData.uFrameIndex++;
 
     return true;
 }

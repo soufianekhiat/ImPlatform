@@ -905,6 +905,23 @@ IMPLATFORM_API void ImPlatform_GfxViewportPost(void)
 
 // ImPlatform API - GfxAPISwapBuffer
 // Presents the main viewport (upstream FramePresent)
+// The present mode of the swap chain: FIFO, or the first of mailbox and immediate the surface has. The swap chain is
+// rebuilt with it at the next ImPlatform_GfxCheck.
+IMPLATFORM_API bool ImPlatform_SetVSync(bool vsync)
+{
+    if (!g_GfxData.device || g_MainWindowData.Surface == VK_NULL_HANDLE)
+        return false;
+    const VkPresentModeKHR modes[] = { VK_PRESENT_MODE_MAILBOX_KHR, VK_PRESENT_MODE_IMMEDIATE_KHR, VK_PRESENT_MODE_FIFO_KHR };
+    const VkPresentModeKHR mode = vsync ? VK_PRESENT_MODE_FIFO_KHR
+        : ImGui_ImplVulkanH_SelectPresentMode(g_GfxData.physicalDevice, g_MainWindowData.Surface, modes, IM_COUNTOF(modes));
+    if (mode != g_MainWindowData.PresentMode)
+    {
+        g_MainWindowData.PresentMode = mode;
+        g_SwapChainRebuild = true;
+    }
+    return true;
+}
+
 IMPLATFORM_API bool ImPlatform_GfxAPISwapBuffer(void)
 {
     if (!g_FrameBegun)

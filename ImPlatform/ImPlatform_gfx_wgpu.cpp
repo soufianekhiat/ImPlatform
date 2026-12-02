@@ -181,6 +181,8 @@ ImPlatform_GfxData_WebGPU* ImPlatform_Gfx_GetData_WebGPU(void)
 // Surface Management
 // ============================================================================
 
+static WGPUPresentMode g_PresentMode = WGPUPresentMode_Fifo;    // ImPlatform_SetVSync
+
 static void ImPlatform_ConfigureSurface(unsigned int width, unsigned int height)
 {
     g_GfxData.uSurfaceWidth = width;
@@ -194,9 +196,34 @@ static void ImPlatform_ConfigureSurface(unsigned int width, unsigned int height)
     config.usage = WGPUTextureUsage_RenderAttachment;
     config.width = width;
     config.height = height;
-    config.presentMode = WGPUPresentMode_Fifo;
+    config.presentMode = g_PresentMode;
     config.alphaMode = WGPUCompositeAlphaMode_Auto;
     wgpuSurfaceConfigure(g_GfxData.surface, &config);
+}
+
+// Off: immediate or mailbox where the surface has one (browsers have FIFO only: false there).
+IMPLATFORM_API bool ImPlatform_SetVSync(bool vsync)
+{
+    if (!g_GfxData.surface || !g_GfxData.device)
+        return false;
+    WGPUPresentMode mode = WGPUPresentMode_Fifo;
+    if (!vsync)
+    {
+        WGPUSurfaceCapabilities caps = {};
+        wgpuSurfaceGetCapabilities(g_GfxData.surface, g_GfxData.adapter, &caps);
+        for (size_t i = 0; i < caps.presentModeCount; i++)
+            if (caps.presentModes[i] == WGPUPresentMode_Immediate || (caps.presentModes[i] == WGPUPresentMode_Mailbox && mode == WGPUPresentMode_Fifo))
+                mode = caps.presentModes[i];
+        wgpuSurfaceCapabilitiesFreeMembers(caps);
+        if (mode == WGPUPresentMode_Fifo)
+            return false;
+    }
+    if (mode != g_PresentMode)
+    {
+        g_PresentMode = mode;
+        ImPlatform_ConfigureSurface(g_GfxData.uSurfaceWidth, g_GfxData.uSurfaceHeight);
+    }
+    return true;
 }
 
 // Current framebuffer size of the application window, in pixels

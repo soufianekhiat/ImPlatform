@@ -291,6 +291,20 @@ IMPLATFORM_API void ImPlatform_GfxViewportPost(void)
 #endif
 
 // ImPlatform API - GfxAPISwapBuffer
+// The interval is a presentation parameter: a change resets the device.
+IMPLATFORM_API bool ImPlatform_SetVSync(bool vsync)
+{
+    if (!g_GfxData.pDevice)
+        return false;
+    const UINT interval = vsync ? D3DPRESENT_INTERVAL_ONE : D3DPRESENT_INTERVAL_IMMEDIATE;
+    if (g_GfxData.d3dpp.PresentationInterval != interval)
+    {
+        g_GfxData.d3dpp.PresentationInterval = interval;
+        ImPlatform_Gfx_ResetDevice_DX9(&g_GfxData);
+    }
+    return true;
+}
+
 IMPLATFORM_API bool ImPlatform_GfxAPISwapBuffer(void)
 {
     HRESULT result = g_GfxData.pDevice->Present(NULL, NULL, NULL, NULL);

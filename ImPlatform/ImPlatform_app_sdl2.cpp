@@ -255,9 +255,12 @@ IMPLATFORM_API void ImPlatform_SetLiveResizeCallback(void (*)(void*), void*) {} 
 IMPLATFORM_API bool ImPlatform_PlatformEvents(void)
 {
     SDL_Event event;
+    const double wait = ImPlatform_Pacing_Begin();
+    bool events = wait >= 0.0 && SDL_WaitEventTimeout(NULL, wait * 1000.0 < 1.0 ? 1 : (int)(wait * 1000.0));   // NULL: the event stays queued
     ImPlatform_Native_Pump();
     while (SDL_PollEvent(&event))
     {
+        events = true;
         ImGui_ImplSDL2_ProcessEvent(&event);
         if (event.type == SDL_FINGERDOWN || event.type == SDL_FINGERUP || event.type == SDL_FINGERMOTION)
         {
@@ -329,6 +332,8 @@ IMPLATFORM_API bool ImPlatform_PlatformEvents(void)
 #endif
     }
 
+    ImPlatform_Pacing_End(events);
+
     // Skip rendering when minimized
     if (SDL_GetWindowFlags(g_AppData.pWindow) & SDL_WINDOW_MINIMIZED)
     {
@@ -337,6 +342,15 @@ IMPLATFORM_API bool ImPlatform_PlatformEvents(void)
     }
 
     return true;
+}
+
+// An event of no meaning to the loop ends SDL_WaitEventTimeout; SDL_PushEvent may be called from any thread.
+IMPLATFORM_API void ImPlatform_WakeUp(void)
+{
+    SDL_Event event;
+    SDL_zero(event);
+    event.type = SDL_USEREVENT;
+    SDL_PushEvent(&event);
 }
 
 // ImPlatform API - PlatformNewFrame

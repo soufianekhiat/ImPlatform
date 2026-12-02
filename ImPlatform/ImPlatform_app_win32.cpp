@@ -381,19 +381,30 @@ IMPLATFORM_API void ImPlatform_SetLiveResizeCallback(void (*callback)(void* user
 IMPLATFORM_API bool ImPlatform_PlatformEvents(void)
 {
     MSG msg;
+    const double wait = ImPlatform_Pacing_Begin();
+    bool events = wait >= 0.0 && ::MsgWaitForMultipleObjectsEx(0, NULL, (DWORD)(wait * 1000.0), QS_ALLINPUT, MWMO_INPUTAVAILABLE) != WAIT_TIMEOUT;
     ImPlatform_Native_Pump();
     while (::PeekMessage(&msg, NULL, 0U, 0U, PM_REMOVE))
     {
+        events = true;
         ::TranslateMessage(&msg);
         ::DispatchMessage(&msg);
         if (msg.message == WM_QUIT)
             g_AppData.bDone = true;
     }
+    ImPlatform_Pacing_End(events);
 
     if (g_AppData.bDone)
         return false;
 
     return true;
+}
+
+// A message for the main window ends MsgWaitForMultipleObjectsEx; PostMessage may be called from any thread.
+IMPLATFORM_API void ImPlatform_WakeUp(void)
+{
+    if (g_AppData.hWnd)
+        ::PostMessageW(g_AppData.hWnd, WM_NULL, 0, 0);
 }
 
 // ImPlatform API - PlatformNewFrame

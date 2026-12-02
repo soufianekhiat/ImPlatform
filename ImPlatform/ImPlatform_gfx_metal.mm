@@ -512,6 +512,14 @@ IMPLATFORM_API void ImPlatform_GfxViewportPost(void)
     }
 }
 
+IMPLATFORM_API bool ImPlatform_SetVSync(bool vsync)
+{
+    if (!g_GfxData.pMetalLayer)
+        return false;
+    ((__bridge CAMetalLayer*)g_GfxData.pMetalLayer).displaySyncEnabled = vsync;
+    return true;
+}
+
 // ImPlatform API - GfxAPISwapBuffer
 IMPLATFORM_API bool ImPlatform_GfxAPISwapBuffer(void)
 {

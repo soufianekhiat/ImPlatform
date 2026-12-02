@@ -1472,6 +1472,17 @@ IMPLATFORM_API bool ImPlatform_PlatformEvents(void);
 // shortcut: Win32 only (GLFW, SDL2 and SDL3 keep it and never call it); use their refresh events when needed there.
 IMPLATFORM_API void ImPlatform_SetLiveResizeCallback(void (*callback)(void* user_data), void* user_data);
 
+// Frame pacing, applied by ImPlatform_PlatformEvents().
+// Idle: with `seconds` above 0, once three frames went by without an event, ImPlatform_PlatformEvents() waits for the
+// next one (input, a window change, ImPlatform_WakeUp) up to `seconds`, so a still application draws nothing. While Dear
+// ImGui wants text input or the mouse rests on an item (a caret to blink, a tooltip to show) it waits 0.1 s at most.
+// 0 (the default): no wait. No wait on the web, where the browser paces the frames.
+IMPLATFORM_API void ImPlatform_SetIdleTimeout(float seconds);
+// Ends the current or the next wait of ImPlatform_PlatformEvents(), from any thread (e.g. a worker with a result to show).
+IMPLATFORM_API void ImPlatform_WakeUp(void);
+// At most `fps` frames per second (0, the default: no limit): ImPlatform_PlatformEvents() sleeps until the frame is due.
+IMPLATFORM_API void ImPlatform_SetMaxFrameRate(float fps);
+
 // Check graphics state (device lost, window occluded, etc.)
 // Returns true if graphics are ready to render
 IMPLATFORM_API bool ImPlatform_GfxCheck(void);
@@ -1505,6 +1516,10 @@ IMPLATFORM_API void ImPlatform_GfxViewportPost(void);
 // Swap buffers / present
 // Returns true on success
 IMPLATFORM_API bool ImPlatform_GfxAPISwapBuffer(void);
+
+// Presentation of the main window synchronized with the display's refresh (on by default). Off, frames are presented as
+// soon as they are rendered (tearing where the system allows it). False when the backend cannot change it.
+IMPLATFORM_API bool ImPlatform_SetVSync(bool vsync);
 
 // ============================================================================
 // Custom Title Bar API
@@ -2090,6 +2105,78 @@ void ImPlatform_NotifyDpiChange(float new_scale)
 {
     if (g_DpiChangeCallback)
         g_DpiChangeCallback(new_scale, g_DpiChangeCallbackUserData);
+}
+
+// ============================================================================
+// Frame Pacing Implementation
+// ============================================================================
+
+#include <chrono>
+#include <thread>
+
+static float  g_IdleTimeout = 0.0f;
+static float  g_MaxFrameRate = 0.0f;
+static int    g_BusyFrames = 3;         // Frames still drawn before an idle wait: Dear ImGui settles over a few
+static double g_FrameDue = 0.0;         // When the next frame may start (ImPlatform_SetMaxFrameRate)
+
+IMPLATFORM_API void ImPlatform_SetIdleTimeout(float seconds) { g_IdleTimeout = seconds > 0.0f ? seconds : 0.0f; g_BusyFrames = 3; }
+IMPLATFORM_API void ImPlatform_SetMaxFrameRate(float fps) { g_MaxFrameRate = fps > 0.0f ? fps : 0.0f; }
+
+#ifndef __EMSCRIPTEN__      // The browser paces the frames there
+static double ImPlatform_Pacing_Now()
+{
+    return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
+// Sleeps `seconds`; on Windows with a high resolution timer where there is one (Sleep has the 15.6 ms system tick).
+static void ImPlatform_Pacing_Sleep(double seconds)
+{
+    if (seconds <= 0.0)
+        return;
+#ifdef _WIN32
+#ifndef CREATE_WAITABLE_TIMER_HIGH_RESOLUTION
+#define CREATE_WAITABLE_TIMER_HIGH_RESOLUTION 0x00000002
+#endif
+    static HANDLE timer = ::CreateWaitableTimerExW(NULL, NULL, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+    LARGE_INTEGER due;
+    due.QuadPart = -(LONGLONG)(seconds * 1e7);      // Relative, in 100 ns units
+    if (timer && ::SetWaitableTimer(timer, &due, 0, NULL, NULL, FALSE))
+        ::WaitForSingleObject(timer, INFINITE);
+    else
+        ::Sleep((DWORD)(seconds * 1000.0));
+#else
+    std::this_thread::sleep_for(std::chrono::duration<double>(seconds));
+#endif
+}
+#endif
+
+double ImPlatform_Pacing_Begin(void)
+{
+#ifdef __EMSCRIPTEN__
+    return -1.0;
+#else
+    if (g_MaxFrameRate > 0.0f)
+    {
+        const double now = ImPlatform_Pacing_Now();
+        ImPlatform_Pacing_Sleep(g_FrameDue - now);
+        const double period = 1.0 / g_MaxFrameRate;
+        g_FrameDue = g_FrameDue + period > now ? g_FrameDue + period : now + period;   // Late frames do not pile up
+    }
+    if (g_IdleTimeout <= 0.0f || g_BusyFrames > 0)
+        return -1.0;
+    double wait = g_IdleTimeout;
+    if (ImGui::GetCurrentContext() && (ImGui::GetIO().WantTextInput || ImGui::IsAnyItemHovered()) && wait > 0.1)
+        wait = 0.1;
+    return wait;
+#endif
+}
+
+void ImPlatform_Pacing_End(bool had_events)
+{
+    if (had_events)
+        g_BusyFrames = 3;
+    else if (g_BusyFrames > 0)
+        g_BusyFrames--;
 }
 
 // ============================================================================

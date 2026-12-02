@@ -350,6 +350,11 @@ struct ImPlatform_AppData_Win32* ImPlatform_App_GetData_Win32(void);
 // Internal helpers defined in ImPlatform.h (IMPLATFORM_IMPLEMENTATION section).
 // Declared here so standalone-compiled platform backend .cpp files can call them.
 void ImPlatform_NotifyDpiChange(float new_scale);
+// Frame pacing (ImPlatform_SetIdleTimeout, ImPlatform_SetMaxFrameRate), around the event handling of
+// ImPlatform_PlatformEvents: Begin sleeps until the frame is due and returns how long to wait for an event (below 0: no
+// wait, only the events already there); End is told whether there were events (a wait that ended early counts).
+double ImPlatform_Pacing_Begin(void);
+void ImPlatform_Pacing_End(bool had_events);
 // The rectangles of ImPlatform_QueueRenderPassClearRects() for a width x height target, in whole pixels (x0, y0, x1, y1),
 // clamped, empty ones dropped (a 0 x 0 target: none); the list is emptied. Returns their count.
 int ImPlatform_TakePassClearRects(unsigned int width, unsigned int height, ImVector<ImVec4>* out);

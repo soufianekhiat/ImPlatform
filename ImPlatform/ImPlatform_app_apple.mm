@@ -139,13 +139,20 @@ IMPLATFORM_API bool ImPlatform_PlatformContinue(void)
 IMPLATFORM_API bool ImPlatform_PlatformEvents(void)
 {
     @autoreleasepool {
+        // The first event is waited for up to the idle wait (ImPlatform_Pacing_Begin), the others are taken as they are
+        const double wait = ImPlatform_Pacing_Begin();
+        NSDate* until = wait >= 0.0 ? [NSDate dateWithTimeIntervalSinceNow:wait] : [NSDate distantPast];
+        bool events = false;
         for (;;)
         {
-            NSEvent* event = [NSApp nextEventMatchingMask:NSEventMaskAny untilDate:[NSDate distantPast] inMode:NSDefaultRunLoopMode dequeue:YES];
+            NSEvent* event = [NSApp nextEventMatchingMask:NSEventMaskAny untilDate:until inMode:NSDefaultRunLoopMode dequeue:YES];
             if (!event)
                 break;
+            events = true;
+            until = [NSDate distantPast];
             [NSApp sendEvent:event];
         }
+        ImPlatform_Pacing_End(events);
         ImPlatform_Native_Pump();
 
         if (g_Window.miniaturized)
@@ -154,6 +161,16 @@ IMPLATFORM_API bool ImPlatform_PlatformEvents(void)
             return false;   // Skip frame
         }
         return true;
+    }
+}
+
+// An application-defined event ends nextEventMatchingMask; postEvent:atStart: may be called from any thread.
+IMPLATFORM_API void ImPlatform_WakeUp(void)
+{
+    @autoreleasepool {
+        NSEvent* event = [NSEvent otherEventWithType:NSEventTypeApplicationDefined location:NSZeroPoint modifierFlags:0 timestamp:0
+                                        windowNumber:0 context:nil subtype:0 data1:0 data2:0];
+        [NSApp postEvent:event atStart:NO];
     }
 }
 

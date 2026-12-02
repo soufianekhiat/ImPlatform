@@ -162,6 +162,13 @@ int main()
 - `ImPlatform_GfxViewportPost()` - Render platform windows (multi-viewport)
 - `ImPlatform_GfxAPISwapBuffer()` - Present frame
 
+### Frame Pacing
+
+- `ImPlatform_SetIdleTimeout(seconds)` - Once three frames went by without an event, `ImPlatform_PlatformEvents()` waits for the next one (input, a window change, a wake up) up to `seconds`: a still application draws nothing. While Dear ImGui wants text input or the mouse rests on an item it waits 0.1 s at most (the caret blinks, tooltips show). 0 (default): no wait.
+- `ImPlatform_WakeUp()` - Ends the wait, from any thread (e.g. a worker with a result to show)
+- `ImPlatform_SetMaxFrameRate(fps)` - `ImPlatform_PlatformEvents()` sleeps until the frame is due (0: no limit)
+- `ImPlatform_SetVSync(bool)` - Presentation synchronized with the display (on by default); false when the backend cannot change it (WebGPU in a browser)
+
 ### Shutdown Functions
 
 - `ImPlatform_ShutdownGfxAPI()` - Shutdown graphics backend
@@ -640,7 +647,7 @@ run time (DirectX 9: the device's volume texture capability).
 none of its graphics backends. The application links its own implementation of the graphics
 entry points (`ImPlatform_InitGfxAPI`, `ImPlatform_GfxAPINewFrame`, `ImPlatform_GfxAPIRender`,
 `ImPlatform_GfxAPISwapBuffer`, textures, shaders with `ImPlatform_GetShaderLog` and `ImPlatform_SetShaderProgramBlend`,
-the render passes `ImPlatform_GetRenderPassFormat` / `QueueRenderPass` / `QueueRenderPassClearRects` / `PushPremultipliedAlpha` /
+`ImPlatform_SetVSync`, the render passes `ImPlatform_GetRenderPassFormat` / `QueueRenderPass` / `QueueRenderPassClearRects` / `PushPremultipliedAlpha` /
 `PopPremultipliedAlpha`, the samplers `ImPlatform_PushSamplerEx` / `PopSamplerEx`, the `Supports*` queries, and the functions of every optional group above that it keeps) plus:
 
 ```cpp

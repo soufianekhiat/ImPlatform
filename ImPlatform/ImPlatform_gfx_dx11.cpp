@@ -427,9 +427,12 @@ IMPLATFORM_API void ImPlatform_GfxViewportPost(void)
 #endif
 
 // ImPlatform API - GfxAPISwapBuffer
+static bool g_VSync = true;
+IMPLATFORM_API bool ImPlatform_SetVSync(bool vsync) { g_VSync = vsync; return true; }
+
 IMPLATFORM_API bool ImPlatform_GfxAPISwapBuffer(void)
 {
-    HRESULT hr = g_GfxData.pSwapChain->Present(1, 0); // Present with vsync
+    HRESULT hr = g_GfxData.pSwapChain->Present(g_VSync ? 1 : 0, 0);
     g_GfxData.bSwapChainOccluded = (hr == DXGI_STATUS_OCCLUDED);
     return true;
 }
