@@ -527,6 +527,24 @@ void ImPlatform_Gfx_CleanupDevice_WebGPU(struct ImPlatform_GfxData_WebGPU* pData
 struct ImPlatform_GfxData_WebGPU* ImPlatform_Gfx_GetData_WebGPU(void);
 #endif
 
+#if IMPLATFORM_GFX_SUPPORT_HDR
+// The final pass's constant buffer (ImPlatform_hdr.cpp has its HLSL); 16-byte rows
+typedef struct ImPlatform_HdrConstants
+{
+    float inset[12];        // JP2499's hue geometry: 3 rows of 3, padded to 4
+    float outset_inv[12];
+    float tonescale[4];     // m, s, c, flare
+    float params[4];        // paper white (nits), peak (nits), ImPlatform_HdrOutput, ImPlatform_Tonemap
+    float clear[4];         // The clear color, premultiplied, encoded as Dear ImGui's colors
+} ImPlatform_HdrConstants;
+
+extern bool g_ImPlatform_HdrChanged;     // ImPlatform_SetHdr was called: the backend applies it in ImPlatform_GfxCheck
+// The requested settings on the window's display: the output (never Auto), paper white and peak in nits
+ImPlatform_HdrOutput ImPlatform_Hdr_Resolve(float* paper_white, float* peak);
+void ImPlatform_Hdr_Constants(ImPlatform_HdrOutput output, float paper_white, float peak, ImPlatform_HdrConstants* out);
+const char* ImPlatform_Hdr_HLSL(void);   // vs_main (a fullscreen triangle, no vertex buffer) and ps_main
+#endif
+
 #ifdef __cplusplus
 }
 #endif

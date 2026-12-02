@@ -1450,6 +1450,178 @@ static int ImPlatformDemo_ComputeTest( bool async )
 #endif
 }
 
+#if IMPLATFORM_GFX_SUPPORT_HDR
+static float HdrTestHalf( unsigned short h )
+{
+	const int exponent = ( h >> 10 ) & 31;
+	const float mantissa = (float)( h & 1023 );
+	const float value = exponent == 0 ? mantissa * powf( 2.0f, -24.0f ) : ( 1.0f + mantissa / 1024.0f ) * powf( 2.0f, (float)( exponent - 15 ) );
+	return ( h & 0x8000 ) ? -value : value;
+}
+
+static float HdrTestSrgbDecode( float x )
+{
+	return x <= 0.04045f ? x / 12.92f : powf( ( x + 0.055f ) / 1.055f, 2.4f );
+}
+
+static float HdrTestPq( float nits )
+{
+	const float y = powf( nits / 10000.0f, 0.1593017578125f );
+	return powf( ( 0.8359375f + 18.8515625f * y ) / ( 1.0f + 18.6875f * y ), 78.84375f );
+}
+
+static ImTextureID g_HdrTestContent = 0;
+
+// Copies the test's content into the content plane, from Dear ImGui's draw list: after the planes are cleared
+static void HdrTestCopyContent( const ImDrawList*, const ImDrawCmd* )
+{
+	ImPlatform_CopyTexture( ImPlatform_GetHdrContentTarget(), g_HdrTestContent );
+}
+#endif
+
+// --hdr-test: the final pass of ImPlatform_SetHdr, read back from the swap chain for each output. The left half of the
+// content plane holds a color, the right half nothing (the clear color, grey 0.5, shows), a white square of the UI
+// covers the top left corner. JP2499 is checked against the values of Alwan's implementation. Exit code 0 / 1, 2 where
+// there is no HDR output.
+static int ImPlatformDemo_HdrTest()
+{
+#if IMPLATFORM_GFX_SUPPORT_HDR
+	struct HdrCase
+	{
+		const char* name;
+		ImPlatform_HdrOutput output;
+		ImPlatform_Tonemap tonemap;
+		float paper_white, peak;
+		unsigned short content[ 3 ];	// Half floats
+		float want_content[ 3 ];		// Nits
+	};
+	const HdrCase cases[] = {
+		{ "SDR clip", ImPlatform_HdrOutput_SDR, ImPlatform_Tonemap_Clip, 200.0f, 1000.0f, { 0x3800, 0x3800, 0x3800 }, { 100.0f, 100.0f, 100.0f } },
+		{ "scRGB clip", ImPlatform_HdrOutput_scRGB, ImPlatform_Tonemap_Clip, 200.0f, 1000.0f, { 0x3800, 0x3800, 0x3800 }, { 100.0f, 100.0f, 100.0f } },
+		{ "HDR10 clip", ImPlatform_HdrOutput_HDR10, ImPlatform_Tonemap_Clip, 200.0f, 1000.0f, { 0x3800, 0x3800, 0x3800 }, { 100.0f, 100.0f, 100.0f } },
+		// Alwan, peak 500 nits: (4, 1, 0.25) -> (2.457625, 0.973104, 0.265153) at 100 nits
+		{ "scRGB JP2499", ImPlatform_HdrOutput_scRGB, ImPlatform_Tonemap_JP2499, 100.0f, 500.0f, { 0x4400, 0x3C00, 0x3400 }, { 245.7625f, 97.3104f, 26.5153f } },
+	};
+	const ImVec4 clear( 0.5f, 0.5f, 0.5f, 1.0f );
+	int failures = 0;
+	for ( const HdrCase& test : cases )
+	{
+		ImPlatform_HdrDesc desc = ImPlatform_HdrDesc_Default();
+		desc.output = test.output;
+		desc.tonemap = test.tonemap;
+		desc.paper_white = test.paper_white;
+		desc.peak = test.peak;
+		ImPlatform_SetHdr( &desc );
+		ImPlatform_GfxCheck();
+		float paper_white = 0.0f, peak = 0.0f;
+		if ( ImPlatform_GetHdrOutput( &paper_white, &peak ) != test.output )
+		{
+			printf( "FAIL %s: the output is %d\n", test.name, (int)ImPlatform_GetHdrOutput( NULL, NULL ) );
+			failures++;
+			continue;
+		}
+		unsigned int w = 0, h = 0;
+		ImPlatform_GetBackbufferSize( &w, &h );
+		ImVector<unsigned short> pixels;
+		pixels.resize( (int)( w * h * 4 ) );
+		for ( unsigned int y = 0; y < h; y++ )
+			for ( unsigned int x = 0; x < w; x++ )
+				for ( int c = 0; c < 4; c++ )
+					pixels[ (int)( ( y * w + x ) * 4 + c ) ] = x < w / 2 ? ( c < 3 ? test.content[ c ] : (unsigned short)0x3C00 ) : (unsigned short)0;
+		ImPlatform_TextureDesc content_desc = ImPlatform_TextureDesc_Default( w, h );
+		content_desc.format = ImPlatform_PixelFormat_RGBA16F;
+		g_HdrTestContent = ImPlatform_CreateTexture( pixels.Data, &content_desc );
+		ImPlatform_TextureDesc out_desc = ImPlatform_TextureDesc_Default( w, h );
+		out_desc.format = test.output == ImPlatform_HdrOutput_HDR10 ? ImPlatform_PixelFormat_RGB10A2 : test.output == ImPlatform_HdrOutput_scRGB ? ImPlatform_PixelFormat_RGBA16F : ImPlatform_PixelFormat_RGBA8;
+		ImTextureID out = ImPlatform_CreateRenderTexture( &out_desc );
+		bool copied = false;
+		for ( int frame = 0; frame < 3; frame++ )
+		{
+			ImPlatform_GfxCheck();
+			ImPlatform_GfxAPINewFrame();
+			ImPlatform_PlatformNewFrame();
+			ImGui::NewFrame();
+			ImDrawList* draw = ImGui::GetForegroundDrawList();
+			const ImVec2 origin = ImGui::GetMainViewport()->Pos;
+			draw->AddCallback( HdrTestCopyContent, NULL );
+			draw->AddCallback( ImDrawCallback_ResetRenderState, NULL );
+			draw->AddRectFilled( origin, ImVec2( origin.x + 16.0f, origin.y + 16.0f ), IM_COL32_WHITE );
+			ImGui::Render();
+			ImPlatform_GfxAPIClear( clear );
+			ImPlatform_GfxAPIRender( clear );
+			if ( frame == 2 )
+				copied = ImPlatform_CopyHdrOutput( out );
+#ifdef IMGUI_HAS_VIEWPORT
+			ImPlatform_GfxViewportPre();
+			ImPlatform_GfxViewportPost();
+#endif
+			ImPlatform_GfxAPISwapBuffer();
+		}
+		// Each probe in nits: the UI's white, the content, the clear color
+		const unsigned int px[ 3 ][ 2 ] = { { 4, 4 }, { w / 4, h / 2 }, { 3 * w / 4, h / 2 } };
+		const float clear_nits = HdrTestSrgbDecode( 0.5f ) * paper_white;
+		const float want[ 3 ][ 3 ] = { { paper_white, paper_white, paper_white }, { test.want_content[ 0 ], test.want_content[ 1 ], test.want_content[ 2 ] }, { clear_nits, clear_nits, clear_nits } };
+		for ( int p = 0; p < 3 && copied; p++ )
+		{
+			unsigned char raw[ 8 ] = {};
+			if ( !ImPlatform_ReadTexture( out, px[ p ][ 0 ], px[ p ][ 1 ], 1, 1, raw, sizeof( raw ) ) )
+			{
+				copied = false;
+				break;
+			}
+			float got[ 3 ], expected[ 3 ], tolerance;
+			for ( int c = 0; c < 3; c++ )
+			{
+				if ( test.output == ImPlatform_HdrOutput_SDR )
+				{
+					// The encoded value, as Dear ImGui would have drawn it
+					got[ c ] = raw[ c ] / 255.0f;
+					expected[ c ] = want[ p ][ c ] / paper_white <= 0.0031308f ? want[ p ][ c ] / paper_white * 12.92f : 1.055f * powf( want[ p ][ c ] / paper_white, 1.0f / 2.4f ) - 0.055f;
+					tolerance = 1.5f / 255.0f;
+				}
+				else if ( test.output == ImPlatform_HdrOutput_scRGB )
+				{
+					unsigned short half;
+					memcpy( &half, raw + c * 2, 2 );
+					got[ c ] = HdrTestHalf( half );
+					expected[ c ] = want[ p ][ c ] / 80.0f;
+					tolerance = expected[ c ] * 0.01f + 0.002f;
+				}
+				else
+				{
+					unsigned int packed;
+					memcpy( &packed, raw, 4 );
+					got[ c ] = (float)( ( packed >> ( 10 * c ) ) & 1023 ) / 1023.0f;
+					expected[ c ] = HdrTestPq( want[ p ][ c ] );		// Grey and white: the same in Rec.2020
+					tolerance = 2.5f / 1023.0f;
+				}
+			}
+			const bool ok = fabsf( got[ 0 ] - expected[ 0 ] ) <= tolerance && fabsf( got[ 1 ] - expected[ 1 ] ) <= tolerance && fabsf( got[ 2 ] - expected[ 2 ] ) <= tolerance;
+			printf( "  %s %s: %.4f %.4f %.4f, want %.4f %.4f %.4f%s\n", test.name, p == 0 ? "UI white" : p == 1 ? "content" : "clear", got[ 0 ], got[ 1 ], got[ 2 ],
+					expected[ 0 ], expected[ 1 ], expected[ 2 ], ok ? "" : "  <-- FAIL" );
+			failures += ok ? 0 : 1;
+		}
+		if ( !copied )
+		{
+			printf( "FAIL %s: no output read back\n", test.name );
+			failures++;
+		}
+		ImPlatform_DestroyTexture( out );
+		ImPlatform_DestroyTexture( g_HdrTestContent );
+		g_HdrTestContent = 0;
+	}
+	ImPlatform_HdrDesc off = ImPlatform_HdrDesc_Default();
+	off.output = ImPlatform_HdrOutput_Off;
+	ImPlatform_SetHdr( &off );
+	ImPlatform_GfxCheck();
+	printf( failures ? "FAIL (%d)\n" : "PASS\n", failures );
+	return failures ? 1 : 0;
+#else
+	printf( "SKIP: no HDR output on this backend\n" );
+	return 2;
+#endif
+}
+
 #if IMPLATFORM_GFX_SUPPORT_DEVICE_CONTROL
 #include <chrono>
 #endif
@@ -1734,6 +1906,46 @@ static bool DescribeColorProfile( const unsigned char* icc, int size, char* out,
 	return true;
 }
 
+#if IMPLATFORM_GFX_SUPPORT_HDR && IMPLATFORM_GFX_SUPPORT_SHADER_PARTS
+// The HDR sample of the Platform window: a ramp of scene values from 1/16 to 64 in four hues drawn into the content
+// plane, and the same rectangle made transparent in the UI plane (an opaque draw of zeros) so the content shows there
+static ImPlatform_ShaderProgram g_HdrRamp[ 2 ] = {};	// The ramp, the hole
+static ImVec4 g_HdrRampRect;
+
+static bool CreateHdrRamp()
+{
+	for ( int i = 0; i < 2; i++ )
+	{
+		ImPlatform_ShaderParts parts = {};
+		parts.defines = i ? "HOLE=1" : "HOLE=0";
+		parts.ps_body = "#if HOLE\n"
+						"        col_out = float4(0.0, 0.0, 0.0, 0.0);\n"
+						"#else\n"
+						"        float band = floor(v.uv.y * 4.0);\n"
+						"        float3 hue = band < 1.0 ? float3(1.0, 1.0, 1.0) : band < 2.0 ? float3(1.0, 0.2, 0.1) : band < 3.0 ? float3(0.2, 1.0, 0.2) : float3(0.15, 0.3, 1.0);\n"
+						"        col_out = float4(hue * exp2(v.uv.x * 10.0 - 4.0), 1.0);\n"
+						"#endif\n";
+		ImPlatform_Shader vs = ImPlatform_CreateShaderFromParts( &parts, ImPlatform_ShaderStage_Vertex );
+		ImPlatform_Shader ps = ImPlatform_CreateShaderFromParts( &parts, ImPlatform_ShaderStage_Fragment );
+		g_HdrRamp[ i ] = vs && ps ? ImPlatform_CreateShaderProgram( vs, ps ) : NULL;
+		if ( !g_HdrRamp[ i ] )
+			return false;
+		ImPlatform_SetShaderProgramBlendPreset( g_HdrRamp[ i ], ImPlatform_BlendPreset_Opaque );
+	}
+	return true;
+}
+
+static void DrawHdrRamp( const ImDrawList*, const ImDrawCmd* )
+{
+	ImPlatform_DrawQuadNow( g_HdrRamp[ 1 ], g_HdrRampRect, ImVec4( 0.0f, 0.0f, 1.0f, 1.0f ) );
+	if ( ImPlatform_PushRenderTarget( ImPlatform_GetHdrContentTarget(), false ) )
+	{
+		ImPlatform_DrawQuadNow( g_HdrRamp[ 0 ], g_HdrRampRect, ImVec4( 0.0f, 0.0f, 1.0f, 1.0f ) );
+		ImPlatform_PopRenderTarget();
+	}
+}
+#endif
+
 static void DisplayProfileChanged( void* changes )
 {
 	++*( int* )changes;
@@ -1784,6 +1996,40 @@ static void PlatformDemo()
 						 display.max_luminance, display.max_full_frame_luminance, display.min_luminance, display.sdr_white_level, display.headroom );
 		else
 			ImGui::TextUnformatted( "No display information" );
+#endif
+#if IMPLATFORM_GFX_SUPPORT_HDR
+		ImGui::SeparatorText( "HDR output" );
+		static ImPlatform_HdrDesc hdr = { ImPlatform_HdrOutput_Off, ImPlatform_Tonemap_JP2499, 0.0f, 0.0f };
+		bool hdr_changed = false;
+		ImGui::SetNextItemWidth( ImPlatform_EmSize( 8.0f ) );
+		hdr_changed |= ImGui::Combo( "Output", (int*)&hdr.output, "Off\0Auto\0SDR\0HDR10\0scRGB\0" );
+		ImGui::SetNextItemWidth( ImPlatform_EmSize( 8.0f ) );
+		hdr_changed |= ImGui::Combo( "Tonemap", (int*)&hdr.tonemap, "JP2499\0Clip\0" );
+		ImGui::SetNextItemWidth( ImPlatform_EmSize( 8.0f ) );
+		hdr_changed |= ImGui::SliderFloat( "Paper white (nits, 0: system)", &hdr.paper_white, 0.0f, 500.0f, "%.0f" );
+		ImGui::SetNextItemWidth( ImPlatform_EmSize( 8.0f ) );
+		hdr_changed |= ImGui::SliderFloat( "Peak (nits, 0: display)", &hdr.peak, 0.0f, 4000.0f, "%.0f" );
+		if ( hdr_changed )
+			ImPlatform_SetHdr( &hdr );
+		float paper_white = 0.0f, peak = 0.0f;
+		const ImPlatform_HdrOutput running = ImPlatform_GetHdrOutput( &paper_white, &peak );
+		static const char* const outputs[] = { "Off", "Auto", "SDR", "HDR10", "scRGB" };
+		ImGui::Text( "Running: %s, paper white %.0f nits, peak %.0f nits", outputs[ running ], paper_white, peak );
+#if IMPLATFORM_GFX_SUPPORT_SHADER_PARTS
+		static bool ramp_ready = CreateHdrRamp();
+		if ( running != ImPlatform_HdrOutput_Off && ramp_ready && ImGui::GetWindowViewport() == ImGui::GetMainViewport() )
+		{
+			// Scene values 1/16 to 64 from left to right: the content plane, seen through the UI
+			const ImVec2 size( ImGui::GetContentRegionAvail().x, ImPlatform_EmSize( 4.0f ) );
+			const ImVec2 pos = ImGui::GetCursorScreenPos();
+			const ImVec2 origin = ImGui::GetMainViewport()->Pos;
+			const ImVec2 scale = ImGui::GetIO().DisplayFramebufferScale;
+			g_HdrRampRect = ImVec4( ( pos.x - origin.x ) * scale.x, ( pos.y - origin.y ) * scale.y, ( pos.x + size.x - origin.x ) * scale.x, ( pos.y + size.y - origin.y ) * scale.y );
+			ImGui::Dummy( size );
+			ImGui::GetWindowDrawList()->AddCallback( DrawHdrRamp, NULL );
+			ImGui::GetWindowDrawList()->AddCallback( ImDrawCallback_ResetRenderState, NULL );
+		}
+#endif
 #endif
 #if IMPLATFORM_APP_SUPPORT_CURSOR
 		ImGui::SeparatorText( "Cursor" );
@@ -2614,6 +2860,7 @@ int main( int argc, char** argv )
 	const bool windowLifeQuit = windowLifeTest && argc > 2 && strcmp( argv[ 2 ], "quit" ) == 0;	// Cocoa: by the Quit menu item
 #endif
 	const bool deviceLostTest = argc > 1 && strcmp( argv[ 1 ], "--device-lost-test" ) == 0;
+	const bool hdrTest = argc > 1 && strcmp( argv[ 1 ], "--hdr-test" ) == 0;
 	int deviceLostFrame = 0;
 	const bool directDrawTest = argc > 1 && strcmp( argv[ 1 ], "--direct-draw-test" ) == 0;
 	const bool partsTest = argc > 1 && strcmp( argv[ 1 ], "--shader-parts-test" ) == 0;
@@ -2895,6 +3142,11 @@ int main( int argc, char** argv )
 			}
 		}
 #endif
+		if ( hdrTest )
+		{
+			exitCode = ImPlatformDemo_HdrTest();
+			break;
+		}
 		if ( deviceLostTest && ++deviceLostFrame > 3 )
 		{
 			exitCode = ImPlatformDemo_DeviceLostTest();

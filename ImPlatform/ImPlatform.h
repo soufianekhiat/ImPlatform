@@ -277,6 +277,10 @@
     #ifndef IMPLATFORM_GFX_SUPPORT_DEVICE_CONTROL
         #define IMPLATFORM_GFX_SUPPORT_DEVICE_CONTROL IMPLATFORM_GFX_IN(IM_GFX_DIRECTX11 | IM_GFX_DIRECTX12)
     #endif
+    // HDR output with a UI plane and a content plane: ImPlatform_SetHdr ... ImPlatform_CopyHdrOutput
+    #ifndef IMPLATFORM_GFX_SUPPORT_HDR
+        #define IMPLATFORM_GFX_SUPPORT_HDR IMPLATFORM_GFX_IN(IM_GFX_DIRECTX11)
+    #endif
 #endif
 
 // Platform feature support flags
@@ -1319,6 +1323,53 @@ IMPLATFORM_API ImTextureID ImPlatform_CaptureViewport(ImGuiViewport* viewport, u
 IMPLATFORM_API bool ImPlatform_ReadCapture(ImTextureID capture, unsigned int width, unsigned int height, void* out_rgba, size_t out_size);
 #endif
 
+#if IMPLATFORM_GFX_SUPPORT_HDR
+// HDR output. The main viewport is drawn in two planes: Dear ImGui's draws go to the UI plane, 8-bit and sRGB encoded
+// as without HDR, and the application draws its HDR content into the content plane (ImPlatform_GetHdrContentTarget).
+// A final pass tonemaps the content to the display, composites the UI over it the way Dear ImGui blends (so the UI is
+// the same pixels as in SDR, its white at paper white) and encodes for the swap chain. Where the content plane is
+// transparent the clear color of ImPlatform_GfxAPIClear shows. Secondary viewports stay SDR: the system shows them at
+// its SDR white level.
+typedef enum ImPlatform_HdrOutput
+{
+    ImPlatform_HdrOutput_Off = 0,   // No planes: the swap chain gets Dear ImGui's draws, as without this API
+    ImPlatform_HdrOutput_Auto,      // HDR10 where the display is in HDR or nothing is known of it, SDR otherwise
+    ImPlatform_HdrOutput_SDR,       // The planes on an 8-bit swap chain: the content tonemapped to SDR white
+    ImPlatform_HdrOutput_HDR10,     // 10-bit swap chain, Rec.2020 primaries, PQ (SMPTE ST 2084)
+    ImPlatform_HdrOutput_scRGB      // Half float swap chain, Rec.709 primaries, linear, 1.0 = 80 nits
+} ImPlatform_HdrOutput;
+
+typedef enum ImPlatform_Tonemap
+{
+    ImPlatform_Tonemap_JP2499 = 0,  // Juan Pablo Zambrano's JP-2499 picture formation: scene-linear content (0.18 grey)
+                                    // to the display's peak, hue-preserving
+    ImPlatform_Tonemap_Clip         // Display-linear content, 1.0 = paper white, clipped at the peak
+} ImPlatform_Tonemap;
+
+typedef struct ImPlatform_HdrDesc
+{
+    ImPlatform_HdrOutput output;
+    ImPlatform_Tonemap   tonemap;
+    float paper_white;  // Nits of the UI's white (and of 1.0 with Clip). 0: the system's SDR white level, else 200
+    float peak;         // Nits the content may reach. 0: the display's peak (ImPlatform_GetDisplayInfo), else 1000
+} ImPlatform_HdrDesc;
+
+// Auto, JP2499, paper white and peak from the system
+IMPLATFORM_API ImPlatform_HdrDesc ImPlatform_HdrDesc_Default(void);
+// Applied by the next ImPlatform_GfxCheck (the swap chain is recreated when its format changes). Call it again to
+// follow the display (ImPlatform_SetDisplayColorProfileCallback reports a move to another monitor).
+IMPLATFORM_API void ImPlatform_SetHdr(const ImPlatform_HdrDesc* desc);
+// What runs, with the paper white and peak in use (may be NULL)
+IMPLATFORM_API ImPlatform_HdrOutput ImPlatform_GetHdrOutput(float* paper_white, float* peak);
+// The content plane, RGBA16F of the backbuffer's size, linear Rec.709 premultiplied by alpha, cleared to transparent
+// each frame: draw into it from a draw callback with ImPlatform_PushRenderTarget(target, false). 0 while the output is
+// Off. It changes with the backbuffer's size: take it each frame.
+IMPLATFORM_API ImTextureID ImPlatform_GetHdrContentTarget(void);
+// The image presented this frame, after ImPlatform_GfxAPIRender: copied into dst, a render texture of the backbuffer's
+// size and of the swap chain's format (RGBA8 for SDR, RGB10A2 for HDR10, RGBA16F for scRGB). For tests and captures.
+IMPLATFORM_API bool ImPlatform_CopyHdrOutput(ImTextureID dst);
+#endif
+
 IMPLATFORM_API bool ImPlatform_SupportsCompute(void);
 
 #if IMPLATFORM_GFX_SUPPORT_COMPUTE
@@ -2069,6 +2120,9 @@ const void* ImPlatform_PassClearZeros(void) { return g_PassClearZeros; }
 
 // Shader compile log, blend presets, asynchronous program compilation
 #include "ImPlatform_shader_common.cpp"
+
+// HDR output: settings, the final pass's constants and HLSL
+#include "ImPlatform_hdr.cpp"
 
 // The system theme, clipboard images and macOS gestures, taken from the system rather than the window library
 #include "ImPlatform_native.cpp"

@@ -9,6 +9,7 @@
 #include <d3d11.h>
 #include <d3dcompiler.h>
 #include <dxgi.h>
+#include <dxgi1_4.h>
 #include <stdio.h>
 #include <string.h>
 #include <stdint.h>
@@ -63,6 +64,18 @@ static ID3D11SamplerState* g_Samplers[2][3]  = {};
 static ID3D11SamplerState* g_SamplerStack[8] = {};
 static int                 g_SamplerDepth    = 0;
 
+// HDR output (ImPlatform_SetHdr): while it runs, pRenderTargetView is the UI plane's and the swap chain's view is apart
+static ImPlatform_HdrOutput      g_HdrOutput = ImPlatform_HdrOutput_Off;
+static ImPlatform_HdrConstants   g_HdrConstants = {};
+static ID3D11RenderTargetView*   g_HdrSwapRTV = NULL;
+static ID3D11ShaderResourceView* g_HdrUiSRV = NULL;
+static ImTextureID               g_HdrContent = NULL;       // A render texture, so ImPlatform_PushRenderTarget takes it
+static ID3D11VertexShader*       g_HdrVS = NULL;
+static ID3D11PixelShader*        g_HdrPS = NULL;
+static ID3D11Buffer*             g_HdrCB = NULL;
+static DXGI_SWAP_CHAIN_DESC      g_SdrSwapChainDesc = {};    // To come back from a flip model swap chain
+static void ImPlatform_DX11_CreateHdrPlanes(UINT width, UINT height);
+
 // Helper functions
 static void CreateRenderTarget()
 {
@@ -70,7 +83,7 @@ static void CreateRenderTarget()
     g_GfxData.pSwapChain->GetBuffer(0, __uuidof(ID3D11Texture2D), (void**)&pBackBuffer);
     if (pBackBuffer)
     {
-        g_GfxData.pDevice->CreateRenderTargetView(pBackBuffer, NULL, &g_GfxData.pRenderTargetView);
+        g_GfxData.pDevice->CreateRenderTargetView(pBackBuffer, NULL, g_HdrOutput != ImPlatform_HdrOutput_Off ? &g_HdrSwapRTV : &g_GfxData.pRenderTargetView);
 
         // Update stored backbuffer size
         D3D11_TEXTURE2D_DESC bbDesc;
@@ -79,6 +92,8 @@ static void CreateRenderTarget()
         g_ImPlatform_BackbufferH = bbDesc.Height;
 
         pBackBuffer->Release();
+        if (g_HdrOutput != ImPlatform_HdrOutput_Off)
+            ImPlatform_DX11_CreateHdrPlanes(bbDesc.Width, bbDesc.Height);
     }
 }
 
@@ -89,6 +104,9 @@ static void CleanupRenderTarget()
         g_GfxData.pRenderTargetView->Release();
         g_GfxData.pRenderTargetView = NULL;
     }
+    if (g_HdrSwapRTV)  { g_HdrSwapRTV->Release(); g_HdrSwapRTV = NULL; }
+    if (g_HdrUiSRV)    { g_HdrUiSRV->Release();   g_HdrUiSRV = NULL; }
+    if (g_HdrContent)  { ImPlatform_DestroyTexture(g_HdrContent); g_HdrContent = NULL; }
 }
 
 // Internal API - Create DX11 device
@@ -112,6 +130,7 @@ bool ImPlatform_Gfx_CreateDevice_DX11(void* hWnd, ImPlatform_GfxData_DX11* pData
     sd.SampleDesc.Quality = 0;
     sd.Windowed = TRUE;
     sd.SwapEffect = DXGI_SWAP_EFFECT_DISCARD;
+    g_SdrSwapChainDesc = sd;
 
     UINT createDeviceFlags = 0;
     //createDeviceFlags |= D3D11_CREATE_DEVICE_DEBUG;
@@ -263,6 +282,12 @@ bool ImPlatform_Gfx_CreateDevice_DX11(void* hWnd, ImPlatform_GfxData_DX11* pData
 void ImPlatform_Gfx_CleanupDevice_DX11(ImPlatform_GfxData_DX11* pData)
 {
     CleanupRenderTarget();
+    if (g_HdrVS) { g_HdrVS->Release(); g_HdrVS = NULL; }
+    if (g_HdrPS) { g_HdrPS->Release(); g_HdrPS = NULL; }
+    if (g_HdrCB) { g_HdrCB->Release(); g_HdrCB = NULL; }
+    if (g_HdrOutput != ImPlatform_HdrOutput_Off)
+        g_ImPlatform_HdrChanged = true;     // A new device starts without the planes: they come back on its first check
+    g_HdrOutput = ImPlatform_HdrOutput_Off;
 
     if (pData->pSwapChain)
     {
@@ -347,6 +372,9 @@ IMPLATFORM_API bool ImPlatform_InitGfx(void)
     return g_P11_DeviceReady;
 }
 
+static void ImPlatform_DX11_ApplyHdr();
+static void ImPlatform_DX11_HdrPass();
+
 // ImPlatform API - GfxCheck
 IMPLATFORM_API bool ImPlatform_GfxCheck(void)
 {
@@ -358,10 +386,17 @@ IMPLATFORM_API bool ImPlatform_GfxCheck(void)
     }
     g_GfxData.bSwapChainOccluded = false;
 
+    if (g_ImPlatform_HdrChanged)
+    {
+        g_ImPlatform_HdrChanged = false;
+        ImPlatform_DX11_ApplyHdr();
+    }
+
     // Handle window resize
     if (g_GfxData.uResizeWidth != 0 && g_GfxData.uResizeHeight != 0)
     {
         CleanupRenderTarget();
+        g_GfxData.pDeviceContext->OMSetRenderTargets(0, NULL, NULL);    // No view of the buffers stays bound
         g_GfxData.pSwapChain->ResizeBuffers(0, g_GfxData.uResizeWidth, g_GfxData.uResizeHeight, DXGI_FORMAT_UNKNOWN, 0);
         g_GfxData.uResizeWidth = g_GfxData.uResizeHeight = 0;
         CreateRenderTarget();
@@ -387,6 +422,17 @@ IMPLATFORM_API bool ImPlatform_GfxAPIClear(ImVec4 const vClearColor)
     };
 
     g_GfxData.pDeviceContext->OMSetRenderTargets(1, &g_GfxData.pRenderTargetView, NULL);
+    if (g_HdrOutput != ImPlatform_HdrOutput_Off)
+    {
+        // Both planes transparent: the final pass puts the clear color where neither covers
+        memcpy(g_HdrConstants.clear, clear_color_with_alpha, sizeof(clear_color_with_alpha));
+        const float transparent[4] = { 0, 0, 0, 0 };
+        g_GfxData.pDeviceContext->ClearRenderTargetView(g_GfxData.pRenderTargetView, transparent);
+        for (ImPlatform_RTTracking_DX11* entry = g_RTTrackingHead; entry; entry = entry->next)
+            if (entry->pSRV == (ID3D11ShaderResourceView*)g_HdrContent)
+                g_GfxData.pDeviceContext->ClearRenderTargetView(entry->pRTV, transparent);
+        return true;
+    }
     g_GfxData.pDeviceContext->ClearRenderTargetView(g_GfxData.pRenderTargetView, clear_color_with_alpha);
     return true;
 }
@@ -403,6 +449,8 @@ IMPLATFORM_API bool ImPlatform_GfxAPIRender(ImVec4 const vClearColor)
     (void)vClearColor; // Not used for DX11
     ImPlatform_RunRenderPass();
     ImGui_ImplDX11_RenderDrawData(ImGui::GetDrawData());
+    if (g_HdrOutput != ImPlatform_HdrOutput_Off)
+        ImPlatform_DX11_HdrPass();
     return true;
 }
 
@@ -1077,12 +1125,12 @@ IMPLATFORM_API bool ImPlatform_CopyCurrentTarget(ImTextureID dst, int src_x, int
 
 IMPLATFORM_API bool ImPlatform_CopyBackbuffer(ImTextureID dst)
 {
-    if (!dst || !g_GfxData.pSwapChain || !g_GfxData.pDeviceContext)
+    if (!dst || !g_GfxData.pRenderTargetView || !g_GfxData.pDeviceContext)
         return false;
 
-    ID3D11Texture2D* pBackBuffer = NULL;
-    HRESULT hr = g_GfxData.pSwapChain->GetBuffer(0, __uuidof(ID3D11Texture2D), (void**)&pBackBuffer);
-    if (FAILED(hr) || !pBackBuffer)
+    ID3D11Resource* pBackBuffer = NULL;     // With HDR planes, the UI plane: the format callers expect
+    g_GfxData.pRenderTargetView->GetResource(&pBackBuffer);
+    if (!pBackBuffer)
         return false;
 
     ID3D11ShaderResourceView* pDstSRV = (ID3D11ShaderResourceView*)dst;
@@ -1700,7 +1748,7 @@ static int ImPlatform_DX11_BytesPerPixel(DXGI_FORMAT format)
     case DXGI_FORMAT_R8_UNORM: return 1;
     case DXGI_FORMAT_R8G8_UNORM: case DXGI_FORMAT_R16_UNORM: case DXGI_FORMAT_R16_FLOAT: return 2;
     case DXGI_FORMAT_R8G8B8A8_UNORM: case DXGI_FORMAT_B8G8R8A8_UNORM: case DXGI_FORMAT_R16G16_UNORM:
-    case DXGI_FORMAT_R16G16_FLOAT: case DXGI_FORMAT_R32_FLOAT: return 4;
+    case DXGI_FORMAT_R16G16_FLOAT: case DXGI_FORMAT_R32_FLOAT: case DXGI_FORMAT_R10G10B10A2_UNORM: return 4;
     case DXGI_FORMAT_R16G16B16A16_UNORM: case DXGI_FORMAT_R16G16B16A16_FLOAT: case DXGI_FORMAT_R32G32_FLOAT: return 8;
     case DXGI_FORMAT_R32G32B32A32_FLOAT: return 16;
     default: return 0;
@@ -2590,6 +2638,194 @@ IMPLATFORM_API void ImPlatform_EndCustomShader(ImDrawList* draw)
 
     draw->AddCallback(ImGui::GetPlatformIO().DrawCallback_ResetRenderState, NULL);
     ImPlatform_ScopesReapply(draw);     // The reset ended the sampler and premultiplied alpha scopes open here
+}
+
+// ============================================================================
+// HDR output - DirectX 11 Implementation
+// ============================================================================
+
+static void ImPlatform_DX11_CreateHdrPlanes(UINT width, UINT height)
+{
+    D3D11_TEXTURE2D_DESC desc = {};
+    desc.Width = width;
+    desc.Height = height;
+    desc.MipLevels = 1;
+    desc.ArraySize = 1;
+    desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    desc.SampleDesc.Count = 1;
+    desc.Usage = D3D11_USAGE_DEFAULT;
+    desc.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET;
+    ID3D11Texture2D* ui = NULL;
+    if (SUCCEEDED(g_GfxData.pDevice->CreateTexture2D(&desc, NULL, &ui)))
+    {
+        g_GfxData.pDevice->CreateRenderTargetView(ui, NULL, &g_GfxData.pRenderTargetView);
+        g_GfxData.pDevice->CreateShaderResourceView(ui, NULL, &g_HdrUiSRV);
+        ui->Release();
+    }
+    ImPlatform_TextureDesc content = ImPlatform_TextureDesc_Default(width, height);
+    content.format = ImPlatform_PixelFormat_RGBA16F;
+    g_HdrContent = ImPlatform_CreateRenderTexture(&content);
+}
+
+static bool ImPlatform_DX11_CreateHdrPass()
+{
+    if (g_HdrVS && g_HdrPS && g_HdrCB)
+        return true;
+    const char* source = ImPlatform_Hdr_HLSL();
+    const char* entries[2] = { "vs_main", "ps_main" };
+    const char* targets[2] = { "vs_5_0", "ps_5_0" };
+    for (int i = 0; i < 2; i++)
+    {
+        ID3DBlob* code = NULL;
+        ID3DBlob* errors = NULL;
+        if (SUCCEEDED(D3DCompile(source, strlen(source), "ImPlatform_hdr", NULL, NULL, entries[i], targets[i], 0, 0, &code, &errors)))
+        {
+            if (i == 0 && !g_HdrVS)
+                g_GfxData.pDevice->CreateVertexShader(code->GetBufferPointer(), code->GetBufferSize(), NULL, &g_HdrVS);
+            if (i == 1 && !g_HdrPS)
+                g_GfxData.pDevice->CreatePixelShader(code->GetBufferPointer(), code->GetBufferSize(), NULL, &g_HdrPS);
+        }
+        if (errors)
+        {
+            fprintf(stderr, "[ImPlatform HDR] %s\n", (const char*)errors->GetBufferPointer());
+            errors->Release();
+        }
+        if (code)
+            code->Release();
+    }
+    D3D11_BUFFER_DESC cb = {};
+    cb.ByteWidth = sizeof(ImPlatform_HdrConstants);
+    cb.Usage = D3D11_USAGE_DEFAULT;
+    cb.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+    if (!g_HdrCB)
+        g_GfxData.pDevice->CreateBuffer(&cb, NULL, &g_HdrCB);
+    return g_HdrVS && g_HdrPS && g_HdrCB;
+}
+
+// A swap chain for the output: the device's own kind (bit-block transfer, RGBA8) for Off and SDR; for HDR a flip model
+// one, which HDR needs, of the output's format and color space. False when the HDR one cannot be had: an SDR one is
+// made then.
+static bool ImPlatform_DX11_CreateSwapChain(ImPlatform_HdrOutput output)
+{
+    IDXGIFactory2* factory = NULL;
+    if (FAILED(g_GfxData.pSwapChain->GetParent(IID_PPV_ARGS(&factory))))
+        return false;
+    g_GfxData.pDeviceContext->ClearState();
+    g_GfxData.pDeviceContext->Flush();      // The old swap chain's buffers go with it, not later: the window takes a new one
+    g_GfxData.pSwapChain->Release();
+    g_GfxData.pSwapChain = NULL;
+    const bool want_hdr = output == ImPlatform_HdrOutput_HDR10 || output == ImPlatform_HdrOutput_scRGB;
+    if (want_hdr)
+    {
+        DXGI_SWAP_CHAIN_DESC1 desc = {};
+        desc.Format = output == ImPlatform_HdrOutput_HDR10 ? DXGI_FORMAT_R10G10B10A2_UNORM : DXGI_FORMAT_R16G16B16A16_FLOAT;
+        desc.SampleDesc.Count = 1;
+        desc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+        desc.BufferCount = 2;
+        desc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
+        IDXGISwapChain1* swap_chain = NULL;
+        if (SUCCEEDED(factory->CreateSwapChainForHwnd(g_GfxData.pDevice, g_SdrSwapChainDesc.OutputWindow, &desc, NULL, NULL, &swap_chain)))
+        {
+            IDXGISwapChain3* swap_chain3 = NULL;
+            const DXGI_COLOR_SPACE_TYPE space = output == ImPlatform_HdrOutput_HDR10 ? DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020 : DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709;
+            if (SUCCEEDED(swap_chain->QueryInterface(IID_PPV_ARGS(&swap_chain3))) && SUCCEEDED(swap_chain3->SetColorSpace1(space)))
+                swap_chain->QueryInterface(IID_PPV_ARGS(&g_GfxData.pSwapChain));
+            if (swap_chain3)
+                swap_chain3->Release();
+            swap_chain->Release();
+            if (!g_GfxData.pSwapChain)
+                g_GfxData.pDeviceContext->Flush();
+        }
+    }
+    const bool hdr = g_GfxData.pSwapChain != NULL;
+    if (!hdr)
+    {
+        DXGI_SWAP_CHAIN_DESC desc = g_SdrSwapChainDesc;     // Size 0: the window's
+        factory->CreateSwapChain(g_GfxData.pDevice, &desc, &g_GfxData.pSwapChain);
+    }
+    factory->MakeWindowAssociation(g_SdrSwapChainDesc.OutputWindow, DXGI_MWA_NO_ALT_ENTER);
+    factory->Release();
+    return hdr == want_hdr;
+}
+
+static void ImPlatform_DX11_ApplyHdr()
+{
+    float paper_white = 0.0f, peak = 0.0f;
+    ImPlatform_HdrOutput output = ImPlatform_Hdr_Resolve(&paper_white, &peak);
+    if (output != ImPlatform_HdrOutput_Off && !ImPlatform_DX11_CreateHdrPass())
+        output = ImPlatform_HdrOutput_Off;
+    const bool flip_before = g_HdrOutput == ImPlatform_HdrOutput_HDR10 || g_HdrOutput == ImPlatform_HdrOutput_scRGB;
+    const bool flip_after = output == ImPlatform_HdrOutput_HDR10 || output == ImPlatform_HdrOutput_scRGB;
+    CleanupRenderTarget();
+    g_GfxData.pDeviceContext->OMSetRenderTargets(0, NULL, NULL);
+    if ((flip_before || flip_after) && !ImPlatform_DX11_CreateSwapChain(output))
+    {
+        fprintf(stderr, "[ImPlatform HDR] no swap chain for the output %d: SDR\n", (int)output);
+        output = ImPlatform_HdrOutput_SDR;
+        peak = paper_white;
+    }
+    g_HdrOutput = output;
+    ImPlatform_Hdr_Constants(output, paper_white, peak, &g_HdrConstants);
+    if (g_GfxData.pSwapChain)
+        CreateRenderTarget();
+}
+
+static void ImPlatform_DX11_HdrPass()
+{
+    ID3D11DeviceContext* ctx = g_GfxData.pDeviceContext;
+    ID3D11ShaderResourceView* content = (ID3D11ShaderResourceView*)g_HdrContent;
+    if (!g_HdrSwapRTV || !g_HdrUiSRV || !content)
+        return;
+    ctx->UpdateSubresource(g_HdrCB, 0, NULL, &g_HdrConstants, 0, 0);
+    ctx->OMSetRenderTargets(1, &g_HdrSwapRTV, NULL);
+    const D3D11_VIEWPORT viewport = { 0.0f, 0.0f, (float)g_ImPlatform_BackbufferW, (float)g_ImPlatform_BackbufferH, 0.0f, 1.0f };
+    ctx->RSSetViewports(1, &viewport);
+    ctx->RSSetState(NULL);
+    ctx->OMSetBlendState(NULL, NULL, 0xFFFFFFFF);
+    ctx->OMSetDepthStencilState(NULL, 0);
+    ctx->IASetInputLayout(NULL);
+    ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    ctx->VSSetShader(g_HdrVS, NULL, 0);
+    ctx->GSSetShader(NULL, NULL, 0);
+    ctx->PSSetShader(g_HdrPS, NULL, 0);
+    ctx->PSSetConstantBuffers(0, 1, &g_HdrCB);
+    ID3D11ShaderResourceView* planes[2] = { content, g_HdrUiSRV };
+    ctx->PSSetShaderResources(0, 2, planes);
+    ctx->Draw(3, 0);
+    ID3D11ShaderResourceView* unbound[2] = {};
+    ctx->PSSetShaderResources(0, 2, unbound);   // The planes are render targets again next frame
+    ctx->OMSetRenderTargets(1, &g_GfxData.pRenderTargetView, NULL);
+}
+
+IMPLATFORM_API ImPlatform_HdrOutput ImPlatform_GetHdrOutput(float* paper_white, float* peak)
+{
+    const bool on = g_HdrOutput != ImPlatform_HdrOutput_Off;
+    if (paper_white) *paper_white = on ? g_HdrConstants.params[0] : 0.0f;
+    if (peak)        *peak = on ? g_HdrConstants.params[1] : 0.0f;
+    return g_HdrOutput;
+}
+
+IMPLATFORM_API ImTextureID ImPlatform_GetHdrContentTarget(void)
+{
+    return g_HdrContent;
+}
+
+IMPLATFORM_API bool ImPlatform_CopyHdrOutput(ImTextureID dst)
+{
+    if (!dst || !g_GfxData.pSwapChain)
+        return false;
+    ID3D11Texture2D* buffer = NULL;
+    if (FAILED(g_GfxData.pSwapChain->GetBuffer(0, __uuidof(ID3D11Texture2D), (void**)&buffer)) || !buffer)
+        return false;
+    ID3D11Resource* target = NULL;
+    ((ID3D11ShaderResourceView*)dst)->GetResource(&target);
+    if (target)
+    {
+        g_GfxData.pDeviceContext->CopyResource(target, buffer);
+        target->Release();
+    }
+    buffer->Release();
+    return target != NULL;
 }
 
 #endif // IM_GFX_DIRECTX11

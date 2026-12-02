@@ -441,6 +441,36 @@ DirectX 11 reports the loss and leaves the restart to the application (`ImPlatfo
 there). `ImPlatformDemo --device-lost-test` removes the device on purpose (`ImPlatform_GfxDebugRemoveDevice()`),
 recreates it and reads a frame back.
 
+#### HDR Output (when `IMPLATFORM_GFX_SUPPORT_HDR` is enabled: DirectX 11)
+
+With HDR the main viewport is drawn in two planes. Dear ImGui's draws go to the UI plane, 8-bit and sRGB encoded as
+without HDR; the application draws its HDR content (linear Rec.709, premultiplied) into the content plane. A final pass
+tonemaps the content to the display, composites the UI over it the way Dear ImGui blends, so the UI keeps its SDR
+pixels with its white at paper white, and encodes for the swap chain: HDR10 (PQ, Rec.2020, 10-bit), scRGB (linear,
+half float) or SDR. Where neither plane covers, the clear color shows.
+
+```cpp
+ImPlatform_HdrDesc hdr = ImPlatform_HdrDesc_Default();  // Auto: HDR10 on an HDR display (or one nothing is known of), SDR otherwise
+hdr.tonemap = ImPlatform_Tonemap_JP2499;                // Scene-linear content (0.18 grey) to the display's peak; Clip: 1.0 = paper white
+hdr.paper_white = 0.0f;                                 // 0: the system's SDR white level (Windows), else 200 nits
+hdr.peak = 0.0f;                                        // 0: the display's peak (ImPlatform_GetDisplayInfo), else 1000 nits
+ImPlatform_SetHdr(&hdr);                                // Applied by the next ImPlatform_GfxCheck
+
+// In a draw callback: content drawn into the content plane
+if (ImPlatform_PushRenderTarget(ImPlatform_GetHdrContentTarget(), false))
+{
+    ImPlatform_DrawQuadNow(program, rect, ImVec4(0, 0, 1, 1));
+    ImPlatform_PopRenderTarget();
+}
+```
+
+The UI plane is opaque under Dear ImGui's windows: content shows where nothing of the UI is drawn (a window with
+`ImGuiWindowFlags_NoBackground`) or where the application makes the UI transparent (the demo's ramp draws zeros with the
+`Opaque` blend preset). JP2499 is Juan Pablo Zambrano's picture formation with its default controls; the pass matches
+Alwan's implementation. Secondary viewports stay SDR, which the system shows at its SDR white level.
+`ImPlatformDemo --hdr-test` reads the final pass back for SDR, scRGB and HDR10 and checks JP2499; the Platform window has
+the settings and a ramp of scene values from 1/16 to 64.
+
 #### Pen and Touch Input
 
 Dear ImGui sees a pen or a finger as the mouse. These calls give what the mouse does not carry, the same way on every
@@ -696,6 +726,7 @@ between backends:
 | `COMPUTE` | `CreateStorageTexture`, `DispatchCompute` | | | x | x | 4.3+ | x | | |
 | `DEPTH_DRAW` | `CreateRenderTextureWithDepth`, `DrawMesh` | | | x | x | | | | |
 | `DEVICE_CONTROL` | `GfxDeviceLost`, `GfxRecreateDevice`, `GfxAdapterName`, testing aids | | | x | x | | | | |
+| `HDR` | `SetHdr`, `GetHdrOutput`, `GetHdrContentTarget`, `CopyHdrOutput` | | | x | | | | | |
 
 `ImPlatform_SupportsReadback()`, `SupportsCompute()` and `SupportsDepthDraw()` are declared on every backend and
 answer at run time (OpenGL compute needs a 4.3 context). Custom shaders (`IMPLATFORM_GFX_SUPPORT_CUSTOM_SHADER`) are on every
@@ -718,7 +749,10 @@ void ImPlatform_Gfx_OnResize_Custom(unsigned int uWidth, unsigned int uHeight);
 ```
 
 The `IMPLATFORM_GFX_SUPPORT_*` feature flags and API groups default to 1 and can each be predefined to 0
-to describe what the application's backend supports (a group set to 0 is neither declared nor needed). With GLFW the window is created with
+to describe what the application's backend supports (a group set to 0 is neither declared nor needed). For `HDR`,
+`ImPlatform_SetHdr` and `ImPlatform_HdrDesc_Default` stay ImPlatform's: the backend implements the other three, applies
+the settings when `g_ImPlatform_HdrChanged` is set (`ImPlatform_Internal.h`: `ImPlatform_Hdr_Resolve`,
+`ImPlatform_Hdr_Constants` and the pass's HLSL, `ImPlatform_Hdr_HLSL`). With GLFW the window is created with
 `GLFW_NO_API`. The asynchronous shader jobs, `ImPlatform_BlendDesc_Preset` and `ImPlatform_SetShaderProgramBlendPreset` stay ImPlatform's: a job calls the
 application's `ImPlatform_CreateShader` and `ImPlatform_CreateShaderProgram` when it is created.
 
@@ -838,6 +872,7 @@ ImPlatformDemo_Win32_DX12 --mesh-stream-test   # the same through ImPlatform_Dra
 ImPlatformDemo_Win32_DX12 --blend-test         # one program drawn with six blend presets (additive to lighten), set by name from draw callbacks
 ImPlatformDemo_Win32_DX12 --shader-async-test  # programs compiled asynchronously, a defines permutation, the log of a shader that fails
 ImPlatformDemo_Win32_DX12 --screenshot-test    # the main viewport captured and read back
+ImPlatformDemo_Win32_DX11 --hdr-test           # the HDR final pass read back: SDR, scRGB and HDR10 outputs, JP2499 against Alwan's values
 ImPlatformDemo_SDL3_OpenGL3 --pen-test         # SDL3: synthetic pen events come out as pen samples (exit 2 elsewhere)
 ImPlatformDemo_SDL3_OpenGL3 --touch-test       # two fingers touch, spread, turn and lift, then a trackpad pinch: touch points and gesture (exit 2 on GLFW)
 ImPlatformDemo_Win32_DX11 --drop-test          # a drag with a file and a URL enters, moves, drops, leaves: the drop events (exit 2 on GLFW off Windows)
@@ -871,6 +906,7 @@ ImPlatform/
 │   ├── ImPlatform_gfx_*.cpp     # Graphics API backends (DX, OpenGL, Vulkan, etc.)
 │   ├── ImPlatform_shader_parts.cpp  # HLSL / GLSL / MSL generation from shader parts
 │   ├── ImPlatform_shader_common.cpp # Shader compile log, blend presets, asynchronous program compilation
+│   ├── ImPlatform_hdr.cpp       # HDR output: settings, JP2499 constants and the final pass's HLSL
 │   ├── ImPlatform_native.cpp    # System theme, clipboard images, macOS gestures: taken from the system itself
 │   └── ImPlatform_titlebar.cpp  # Custom titlebar drawing
 ├── ImPlatformDemo/

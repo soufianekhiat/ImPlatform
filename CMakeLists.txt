@@ -129,6 +129,7 @@ set(IMPLATFORM_COMMON_SOURCES
     ${IMPLATFORM_DIR}/ImPlatform_titlebar.cpp
     ${IMPLATFORM_DIR}/ImPlatform_shader_parts.cpp
     ${IMPLATFORM_DIR}/ImPlatform_shader_common.cpp
+    ${IMPLATFORM_DIR}/ImPlatform_hdr.cpp
     ${IMPLATFORM_DIR}/ImPlatform_native.cpp
 )
 
