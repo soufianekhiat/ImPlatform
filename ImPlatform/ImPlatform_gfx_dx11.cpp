@@ -2754,6 +2754,12 @@ static void ImPlatform_DX11_ApplyHdr()
     ImPlatform_HdrOutput output = ImPlatform_Hdr_Resolve(&paper_white, &peak);
     if (output != ImPlatform_HdrOutput_Off && !ImPlatform_DX11_CreateHdrPass())
         output = ImPlatform_HdrOutput_Off;
+    if (output == g_HdrOutput)
+    {
+        // Same swap chain and planes (Auto resolving to what runs, paper white or peak changed): the constants only
+        ImPlatform_Hdr_Constants(output, paper_white, peak, &g_HdrConstants);
+        return;
+    }
     const bool flip_before = g_HdrOutput == ImPlatform_HdrOutput_HDR10 || g_HdrOutput == ImPlatform_HdrOutput_scRGB;
     const bool flip_after = output == ImPlatform_HdrOutput_HDR10 || output == ImPlatform_HdrOutput_scRGB;
     CleanupRenderTarget();
