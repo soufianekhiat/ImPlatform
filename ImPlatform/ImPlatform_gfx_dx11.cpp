@@ -2702,9 +2702,16 @@ static bool ImPlatform_DX11_CreateHdrPass()
     return g_HdrVS && g_HdrPS && g_HdrCB;
 }
 
-// A swap chain for the output: the device's own kind (bit-block transfer, RGBA8) for Off and SDR; for HDR a flip model
-// one, which HDR needs, of the output's format and color space. False when the HDR one cannot be had: an SDR one is
-// made then.
+// The swap chain's format for an output: 8-bit for Off and SDR
+static DXGI_FORMAT ImPlatform_DX11_HdrFormat(ImPlatform_HdrOutput output)
+{
+    return output == ImPlatform_HdrOutput_HDR10 ? DXGI_FORMAT_R10G10B10A2_UNORM
+         : output == ImPlatform_HdrOutput_scRGB ? DXGI_FORMAT_R16G16B16A16_FLOAT : DXGI_FORMAT_R8G8B8A8_UNORM;
+}
+
+// A flip model swap chain of the output's format and color space: HDR needs the flip model, and a window that had one
+// cannot go back to the bit-block transfer kind the device was created with, so Off and SDR get an 8-bit flip model
+// one. When the output's cannot be had, an 8-bit one: false then.
 static bool ImPlatform_DX11_CreateSwapChain(ImPlatform_HdrOutput output)
 {
     IDXGIFactory2* factory = NULL;
@@ -2714,38 +2721,35 @@ static bool ImPlatform_DX11_CreateSwapChain(ImPlatform_HdrOutput output)
     g_GfxData.pDeviceContext->Flush();      // The old swap chain's buffers go with it, not later: the window takes a new one
     g_GfxData.pSwapChain->Release();
     g_GfxData.pSwapChain = NULL;
-    const bool want_hdr = output == ImPlatform_HdrOutput_HDR10 || output == ImPlatform_HdrOutput_scRGB;
-    if (want_hdr)
+    const ImPlatform_HdrOutput attempts[2] = { output, ImPlatform_HdrOutput_SDR };
+    bool wanted = true;
+    for (int i = 0; i < 2 && !g_GfxData.pSwapChain; i++)
     {
+        wanted = i == 0;
         DXGI_SWAP_CHAIN_DESC1 desc = {};
-        desc.Format = output == ImPlatform_HdrOutput_HDR10 ? DXGI_FORMAT_R10G10B10A2_UNORM : DXGI_FORMAT_R16G16B16A16_FLOAT;
+        desc.Format = ImPlatform_DX11_HdrFormat(attempts[i]);
         desc.SampleDesc.Count = 1;
         desc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
         desc.BufferCount = 2;
         desc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
         IDXGISwapChain1* swap_chain = NULL;
-        if (SUCCEEDED(factory->CreateSwapChainForHwnd(g_GfxData.pDevice, g_SdrSwapChainDesc.OutputWindow, &desc, NULL, NULL, &swap_chain)))
-        {
-            IDXGISwapChain3* swap_chain3 = NULL;
-            const DXGI_COLOR_SPACE_TYPE space = output == ImPlatform_HdrOutput_HDR10 ? DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020 : DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709;
-            if (SUCCEEDED(swap_chain->QueryInterface(IID_PPV_ARGS(&swap_chain3))) && SUCCEEDED(swap_chain3->SetColorSpace1(space)))
-                swap_chain->QueryInterface(IID_PPV_ARGS(&g_GfxData.pSwapChain));
-            if (swap_chain3)
-                swap_chain3->Release();
-            swap_chain->Release();
-            if (!g_GfxData.pSwapChain)
-                g_GfxData.pDeviceContext->Flush();
-        }
-    }
-    const bool hdr = g_GfxData.pSwapChain != NULL;
-    if (!hdr)
-    {
-        DXGI_SWAP_CHAIN_DESC desc = g_SdrSwapChainDesc;     // Size 0: the window's
-        factory->CreateSwapChain(g_GfxData.pDevice, &desc, &g_GfxData.pSwapChain);
+        if (FAILED(factory->CreateSwapChainForHwnd(g_GfxData.pDevice, g_SdrSwapChainDesc.OutputWindow, &desc, NULL, NULL, &swap_chain)))
+            continue;
+        IDXGISwapChain3* swap_chain3 = NULL;
+        const DXGI_COLOR_SPACE_TYPE space = attempts[i] == ImPlatform_HdrOutput_HDR10 ? DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020
+                                          : attempts[i] == ImPlatform_HdrOutput_scRGB ? DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709
+                                          : DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
+        if (SUCCEEDED(swap_chain->QueryInterface(IID_PPV_ARGS(&swap_chain3))) && SUCCEEDED(swap_chain3->SetColorSpace1(space)))
+            swap_chain->QueryInterface(IID_PPV_ARGS(&g_GfxData.pSwapChain));
+        if (swap_chain3)
+            swap_chain3->Release();
+        swap_chain->Release();
+        if (!g_GfxData.pSwapChain)
+            g_GfxData.pDeviceContext->Flush();
     }
     factory->MakeWindowAssociation(g_SdrSwapChainDesc.OutputWindow, DXGI_MWA_NO_ALT_ENTER);
     factory->Release();
-    return hdr == want_hdr;
+    return g_GfxData.pSwapChain != NULL && wanted;
 }
 
 static void ImPlatform_DX11_ApplyHdr()
@@ -2760,14 +2764,13 @@ static void ImPlatform_DX11_ApplyHdr()
         ImPlatform_Hdr_Constants(output, paper_white, peak, &g_HdrConstants);
         return;
     }
-    const bool flip_before = g_HdrOutput == ImPlatform_HdrOutput_HDR10 || g_HdrOutput == ImPlatform_HdrOutput_scRGB;
-    const bool flip_after = output == ImPlatform_HdrOutput_HDR10 || output == ImPlatform_HdrOutput_scRGB;
     CleanupRenderTarget();
     g_GfxData.pDeviceContext->OMSetRenderTargets(0, NULL, NULL);
-    if ((flip_before || flip_after) && !ImPlatform_DX11_CreateSwapChain(output))
+    if (ImPlatform_DX11_HdrFormat(g_HdrOutput) != ImPlatform_DX11_HdrFormat(output) && !ImPlatform_DX11_CreateSwapChain(output))
     {
         fprintf(stderr, "[ImPlatform HDR] no swap chain for the output %d: SDR\n", (int)output);
-        output = ImPlatform_HdrOutput_SDR;
+        if (output != ImPlatform_HdrOutput_Off)
+            output = ImPlatform_HdrOutput_SDR;
         peak = paper_white;
     }
     g_HdrOutput = output;

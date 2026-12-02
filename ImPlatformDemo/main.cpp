@@ -1493,12 +1493,14 @@ static int ImPlatformDemo_HdrTest()
 		ImPlatform_Tonemap tonemap;
 		float paper_white, peak;
 		unsigned short content[ 3 ];	// Half floats
-		float want_content[ 3 ];		// Nits
+		float want_content[ 3 ];		// Nits; negative: the clear color (Off has no content plane)
 	};
 	const HdrCase cases[] = {
 		{ "SDR clip", ImPlatform_HdrOutput_SDR, ImPlatform_Tonemap_Clip, 200.0f, 1000.0f, { 0x3800, 0x3800, 0x3800 }, { 100.0f, 100.0f, 100.0f } },
 		{ "scRGB clip", ImPlatform_HdrOutput_scRGB, ImPlatform_Tonemap_Clip, 200.0f, 1000.0f, { 0x3800, 0x3800, 0x3800 }, { 100.0f, 100.0f, 100.0f } },
 		{ "HDR10 clip", ImPlatform_HdrOutput_HDR10, ImPlatform_Tonemap_Clip, 200.0f, 1000.0f, { 0x3800, 0x3800, 0x3800 }, { 100.0f, 100.0f, 100.0f } },
+		// Back from a flip model swap chain, which a window cannot leave for the bit-block transfer kind
+		{ "Off after HDR10", ImPlatform_HdrOutput_Off, ImPlatform_Tonemap_Clip, 200.0f, 1000.0f, { 0, 0, 0 }, { -1.0f, -1.0f, -1.0f } },
 		// Alwan, peak 500 nits: (4, 1, 0.25) -> (2.457625, 0.973104, 0.265153) at 100 nits
 		{ "scRGB JP2499", ImPlatform_HdrOutput_scRGB, ImPlatform_Tonemap_JP2499, 100.0f, 500.0f, { 0x4400, 0x3C00, 0x3400 }, { 245.7625f, 97.3104f, 26.5153f } },
 	};
@@ -1514,7 +1516,10 @@ static int ImPlatformDemo_HdrTest()
 		ImPlatform_SetHdr( &desc );
 		ImPlatform_GfxCheck();
 		float paper_white = 0.0f, peak = 0.0f;
-		if ( ImPlatform_GetHdrOutput( &paper_white, &peak ) != test.output )
+		const bool off = ImPlatform_GetHdrOutput( &paper_white, &peak ) == ImPlatform_HdrOutput_Off;
+		if ( off )
+			paper_white = test.paper_white;	// The encoding of the 8-bit checks
+		if ( ImPlatform_GetHdrOutput( NULL, NULL ) != test.output )
 		{
 			printf( "FAIL %s: the output is %d\n", test.name, (int)ImPlatform_GetHdrOutput( NULL, NULL ) );
 			failures++;
@@ -1560,7 +1565,9 @@ static int ImPlatformDemo_HdrTest()
 		// Each probe in nits: the UI's white, the content, the clear color
 		const unsigned int px[ 3 ][ 2 ] = { { 4, 4 }, { w / 4, h / 2 }, { 3 * w / 4, h / 2 } };
 		const float clear_nits = HdrTestSrgbDecode( 0.5f ) * paper_white;
-		const float want[ 3 ][ 3 ] = { { paper_white, paper_white, paper_white }, { test.want_content[ 0 ], test.want_content[ 1 ], test.want_content[ 2 ] }, { clear_nits, clear_nits, clear_nits } };
+		const float content_nits[ 3 ] = { test.want_content[ 0 ] < 0.0f ? clear_nits : test.want_content[ 0 ], test.want_content[ 1 ] < 0.0f ? clear_nits : test.want_content[ 1 ],
+										  test.want_content[ 2 ] < 0.0f ? clear_nits : test.want_content[ 2 ] };
+		const float want[ 3 ][ 3 ] = { { paper_white, paper_white, paper_white }, { content_nits[ 0 ], content_nits[ 1 ], content_nits[ 2 ] }, { clear_nits, clear_nits, clear_nits } };
 		for ( int p = 0; p < 3 && copied; p++ )
 		{
 			unsigned char raw[ 8 ] = {};
@@ -1572,7 +1579,7 @@ static int ImPlatformDemo_HdrTest()
 			float got[ 3 ], expected[ 3 ], tolerance;
 			for ( int c = 0; c < 3; c++ )
 			{
-				if ( test.output == ImPlatform_HdrOutput_SDR )
+				if ( test.output == ImPlatform_HdrOutput_SDR || test.output == ImPlatform_HdrOutput_Off )
 				{
 					// The encoded value, as Dear ImGui would have drawn it
 					got[ c ] = raw[ c ] / 255.0f;
