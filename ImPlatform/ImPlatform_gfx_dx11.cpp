@@ -9,7 +9,7 @@
 #include <d3d11.h>
 #include <d3dcompiler.h>
 #include <dxgi.h>
-#include <dxgi1_4.h>
+#include <dxgi1_5.h>
 #include <stdio.h>
 #include <string.h>
 #include <stdint.h>
@@ -73,7 +73,8 @@ static ImTextureID               g_HdrContent = NULL;       // A render texture,
 static ID3D11VertexShader*       g_HdrVS = NULL;
 static ID3D11PixelShader*        g_HdrPS = NULL;
 static ID3D11Buffer*             g_HdrCB = NULL;
-static DXGI_SWAP_CHAIN_DESC      g_SdrSwapChainDesc = {};    // To come back from a flip model swap chain
+static HWND                      g_SwapChainWindow = NULL;
+static UINT                      g_SwapChainFlags = 0;       // DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING where the system has it
 static void ImPlatform_DX11_CreateHdrPlanes(UINT width, UINT height);
 
 // Helper functions
@@ -109,10 +110,27 @@ static void CleanupRenderTarget()
     if (g_HdrContent)  { ImPlatform_DestroyTexture(g_HdrContent); g_HdrContent = NULL; }
 }
 
+// A windowed present without vsync still waits for the display unless the flip model swap chain allows tearing
+// (Windows 10 1709 and later, with a driver that has it)
+static UINT ImPlatform_DX11_TearingFlag()
+{
+    IDXGIFactory5* factory = NULL;
+    BOOL tearing = FALSE;
+    if (SUCCEEDED(CreateDXGIFactory1(IID_PPV_ARGS(&factory))))
+    {
+        if (FAILED(factory->CheckFeatureSupport(DXGI_FEATURE_PRESENT_ALLOW_TEARING, &tearing, sizeof(tearing))))
+            tearing = FALSE;
+        factory->Release();
+    }
+    return tearing ? (UINT)DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING : 0u;
+}
+
 // Internal API - Create DX11 device
 bool ImPlatform_Gfx_CreateDevice_DX11(void* hWnd, ImPlatform_GfxData_DX11* pData)
 {
     HWND hwnd = (HWND)hWnd;
+    g_SwapChainWindow = hwnd;
+    g_SwapChainFlags = ImPlatform_DX11_TearingFlag();
 
     // Setup swap chain
     DXGI_SWAP_CHAIN_DESC sd;
@@ -123,14 +141,13 @@ bool ImPlatform_Gfx_CreateDevice_DX11(void* hWnd, ImPlatform_GfxData_DX11* pData
     sd.BufferDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
     sd.BufferDesc.RefreshRate.Numerator = 60;
     sd.BufferDesc.RefreshRate.Denominator = 1;
-    sd.Flags = DXGI_SWAP_CHAIN_FLAG_ALLOW_MODE_SWITCH;
+    sd.Flags = g_SwapChainFlags;
     sd.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
     sd.OutputWindow = hwnd;
     sd.SampleDesc.Count = 1;
     sd.SampleDesc.Quality = 0;
     sd.Windowed = TRUE;
-    sd.SwapEffect = DXGI_SWAP_EFFECT_DISCARD;
-    g_SdrSwapChainDesc = sd;
+    sd.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;     // Flip model: tearing without vsync, and HDR, need it
 
     UINT createDeviceFlags = 0;
     //createDeviceFlags |= D3D11_CREATE_DEVICE_DEBUG;
@@ -397,7 +414,7 @@ IMPLATFORM_API bool ImPlatform_GfxCheck(void)
     {
         CleanupRenderTarget();
         g_GfxData.pDeviceContext->OMSetRenderTargets(0, NULL, NULL);    // No view of the buffers stays bound
-        g_GfxData.pSwapChain->ResizeBuffers(0, g_GfxData.uResizeWidth, g_GfxData.uResizeHeight, DXGI_FORMAT_UNKNOWN, 0);
+        g_GfxData.pSwapChain->ResizeBuffers(0, g_GfxData.uResizeWidth, g_GfxData.uResizeHeight, DXGI_FORMAT_UNKNOWN, g_SwapChainFlags);
         g_GfxData.uResizeWidth = g_GfxData.uResizeHeight = 0;
         CreateRenderTarget();
     }
@@ -480,7 +497,8 @@ IMPLATFORM_API bool ImPlatform_SetVSync(bool vsync) { g_VSync = vsync; return tr
 
 IMPLATFORM_API bool ImPlatform_GfxAPISwapBuffer(void)
 {
-    HRESULT hr = g_GfxData.pSwapChain->Present(g_VSync ? 1 : 0, 0);
+    const UINT tearing = !g_VSync && (g_SwapChainFlags & DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING) ? DXGI_PRESENT_ALLOW_TEARING : 0;
+    HRESULT hr = g_GfxData.pSwapChain->Present(g_VSync ? 1 : 0, tearing);
     g_GfxData.bSwapChainOccluded = (hr == DXGI_STATUS_OCCLUDED);
     return true;
 }
@@ -2709,9 +2727,9 @@ static DXGI_FORMAT ImPlatform_DX11_HdrFormat(ImPlatform_HdrOutput output)
          : output == ImPlatform_HdrOutput_scRGB ? DXGI_FORMAT_R16G16B16A16_FLOAT : DXGI_FORMAT_R8G8B8A8_UNORM;
 }
 
-// A flip model swap chain of the output's format and color space: HDR needs the flip model, and a window that had one
-// cannot go back to the bit-block transfer kind the device was created with, so Off and SDR get an 8-bit flip model
-// one. When the output's cannot be had, an 8-bit one: false then.
+// A flip model swap chain (as the device's own) of the output's format and color space: 8-bit for Off and SDR. A
+// window that had a flip model swap chain cannot go back to the bit-block transfer kind. When the output's cannot be
+// had, an 8-bit one: false then.
 static bool ImPlatform_DX11_CreateSwapChain(ImPlatform_HdrOutput output)
 {
     IDXGIFactory2* factory = NULL;
@@ -2732,8 +2750,9 @@ static bool ImPlatform_DX11_CreateSwapChain(ImPlatform_HdrOutput output)
         desc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
         desc.BufferCount = 2;
         desc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
+        desc.Flags = g_SwapChainFlags;
         IDXGISwapChain1* swap_chain = NULL;
-        if (FAILED(factory->CreateSwapChainForHwnd(g_GfxData.pDevice, g_SdrSwapChainDesc.OutputWindow, &desc, NULL, NULL, &swap_chain)))
+        if (FAILED(factory->CreateSwapChainForHwnd(g_GfxData.pDevice, g_SwapChainWindow, &desc, NULL, NULL, &swap_chain)))
             continue;
         IDXGISwapChain3* swap_chain3 = NULL;
         const DXGI_COLOR_SPACE_TYPE space = attempts[i] == ImPlatform_HdrOutput_HDR10 ? DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020
@@ -2747,7 +2766,7 @@ static bool ImPlatform_DX11_CreateSwapChain(ImPlatform_HdrOutput output)
         if (!g_GfxData.pSwapChain)
             g_GfxData.pDeviceContext->Flush();
     }
-    factory->MakeWindowAssociation(g_SdrSwapChainDesc.OutputWindow, DXGI_MWA_NO_ALT_ENTER);
+    factory->MakeWindowAssociation(g_SwapChainWindow, DXGI_MWA_NO_ALT_ENTER);
     factory->Release();
     return g_GfxData.pSwapChain != NULL && wanted;
 }
