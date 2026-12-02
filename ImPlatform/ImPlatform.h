@@ -1222,8 +1222,9 @@ IMPLATFORM_API ImPlatform_Shader ImPlatform_CreateShaderFromParts(const ImPlatfo
 //   case ImPlatform_ShaderStatus_Ready:     ImPlatform_DrawCustomShaderQuad(program); break;
 //   }
 // Direct3D 10, 11 and 12 compile the HLSL on a worker thread (one for all jobs, in creation order). The other
-// backends compile inside ImPlatform_CreateShaderProgramAsync, on the calling thread (OpenGL compiles on the thread of
-// its context; Vulkan and WebGPU take SPIR-V / WGSL and build their pipelines at the first draw): the job is Ready or
+// backends compile inside ImPlatform_CreateShaderProgramAsync, on the calling thread (OpenGL issues the compile and the
+// link there and the job is Ready once the driver is done: polled without waiting with KHR_parallel_shader_compile,
+// which WebGL 2 browsers have, else at the first ImPlatform_GetShaderJobStatus; Vulkan and WebGPU take SPIR-V / WGSL and build their pipelines at the first draw): the job is Ready or
 // Failed at once there. All these functions are called on the graphics thread.
 typedef enum ImPlatform_ShaderStatus {
     ImPlatform_ShaderStatus_Compiling,

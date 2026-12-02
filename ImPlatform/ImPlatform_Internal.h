@@ -810,6 +810,13 @@ static inline void ImPlatform_AppendNumberedSource(ImGuiTextBuffer& out, const c
 
 // ImPlatform_CreateShaderProgramAsync; list_source: the log of a failure ends with the numbered source of the stage
 // (generated shaders).
+#if IM_CURRENT_GFX == IM_GFX_OPENGL3
+// Programs whose compile and link are issued without waiting (ImPlatform_ShaderJobCreate): while deferred,
+// ImPlatform_CreateShader and ImPlatform_CreateShaderProgram check nothing; ImPlatform_GL_FinishProgram then returns 0
+// while the driver works (KHR_parallel_shader_compile), 1 when the program is ready, -1 when it failed (messages in log).
+void ImPlatform_GL_DeferStatus(bool defer);
+int  ImPlatform_GL_FinishProgram(ImPlatform_ShaderProgram program, ImGuiTextBuffer* log);
+#endif
 ImPlatform_ShaderJob ImPlatform_ShaderJobCreate(const ImPlatform_ShaderDesc* vertex_desc, const ImPlatform_ShaderDesc* fragment_desc,
                                                 bool list_source);
 

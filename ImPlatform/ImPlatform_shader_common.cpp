@@ -8,10 +8,10 @@
 
 #if IMPLATFORM_GFX_SUPPORT_CUSTOM_SHADER
 
+#include <chrono>
 #include <string>
 #ifdef IMPLATFORM_SHADER_COMPILE_THREAD
 #include <atomic>
-#include <chrono>
 #include <condition_variable>
 #include <deque>
 #include <mutex>
@@ -88,6 +88,9 @@ struct ImPlatform_ShaderJobData
     ImPlatform_ShaderProgram program;
     ImPlatform_ShaderStatus  status;
     ImGuiTextBuffer          log;
+#if IM_CURRENT_GFX == IM_GFX_OPENGL3
+    bool                     issued;            // Compile and link sent to the driver (a few jobs a frame)
+#endif
 #ifdef IMPLATFORM_SHADER_COMPILE_THREAD
     bool                     compile[2];        // The stage is HLSL source: the worker turns it into bytecode[]
     char*                    compile_log[2];    // Worker: the messages of a stage that did not compile
@@ -99,6 +102,10 @@ struct ImPlatform_ShaderJobData
 static void ImPlatform_ShaderJobFinish(ImPlatform_ShaderJobData* job)
 {
     const char* const names[2] = { job->stages == 1 ? "compute" : "vertex", "fragment" };
+#if IM_CURRENT_GFX == IM_GFX_OPENGL3
+    const bool defer = job->stages == 2;     // Compiled and linked by the driver while frames go on (see GetShaderJobStatus).
+    ImPlatform_GL_DeferStatus(defer);
+#endif
     for (int i = 0; i < job->stages; i++)
     {
         ImPlatform_ShaderDesc desc = job->desc[i];
@@ -140,6 +147,11 @@ static void ImPlatform_ShaderJobFinish(ImPlatform_ShaderJobData* job)
         if (!job->program)
             job->log.appendf("program: %s\n", ImPlatform_GetShaderLog());
     }
+#if IM_CURRENT_GFX == IM_GFX_OPENGL3
+    ImPlatform_GL_DeferStatus(false);
+    if (defer && job->program)
+        return;     // Still Compiling.
+#endif
     const bool ready = job->stages == 1 ? job->shaders[0] != NULL : job->program != NULL;
     job->status = ready ? ImPlatform_ShaderStatus_Ready : ImPlatform_ShaderStatus_Failed;
     if (!ready)
@@ -249,9 +261,35 @@ ImPlatform_ShaderJob ImPlatform_ShaderJobCreate(const ImPlatform_ShaderDesc* ver
         return job;
     }
 #endif
+#if IM_CURRENT_GFX == IM_GFX_OPENGL3
+    if (job->stages == 2)
+        return job;     // Issued by ImPlatform_GetShaderJobStatus, within a time budget per frame.
+#endif
     ImPlatform_ShaderJobFinish(job);
     return job;
 }
+
+#if IM_CURRENT_GFX == IM_GFX_OPENGL3
+// Sends a job's compile and link to the driver while this frame has spent less than 4 ms doing so (one job at least):
+// WebGL translates and validates the source on the calling thread, so a page starting many programs at once would
+// stall for all of them in one frame.
+static void ImPlatform_GL_IssueJob(ImPlatform_ShaderJobData* job)
+{
+    static int frame = -1;
+    static double spent = 0.0;
+    if (ImGui::GetFrameCount() != frame)
+    {
+        frame = ImGui::GetFrameCount();
+        spent = 0.0;
+    }
+    if (spent > 0.004)
+        return;
+    const auto start = std::chrono::steady_clock::now();
+    job->issued = true;
+    ImPlatform_ShaderJobFinish(job);
+    spent += std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+}
+#endif
 
 IMPLATFORM_API ImPlatform_ShaderJob ImPlatform_CreateShaderProgramAsync(const ImPlatform_ShaderDesc* vertex_desc,
                                                                        const ImPlatform_ShaderDesc* fragment_desc)
@@ -278,6 +316,25 @@ IMPLATFORM_API ImPlatform_ShaderStatus ImPlatform_GetShaderJobStatus(ImPlatform_
 #ifdef IMPLATFORM_SHADER_COMPILE_THREAD
     if (job && job->status == ImPlatform_ShaderStatus_Compiling && job->compiled)
         ImPlatform_ShaderJobFinish(job);
+#endif
+#if IM_CURRENT_GFX == IM_GFX_OPENGL3
+    if (job && job->status == ImPlatform_ShaderStatus_Compiling && job->stages == 2 && !job->issued)
+        ImPlatform_GL_IssueJob(job);
+    if (job && job->status == ImPlatform_ShaderStatus_Compiling && job->program)
+    {
+        const int finished = ImPlatform_GL_FinishProgram(job->program, &job->log);
+        if (finished < 0)
+        {
+            for (int i = 0; i < 2 && job->list_source; i++)
+                if (job->desc[i].source_code)
+                    ImPlatform_AppendNumberedSource(job->log, job->desc[i].source_code);
+            ImPlatform_DestroyShaderProgram(job->program);
+            job->program = NULL;
+            fprintf(stderr, "[ImPlatform] shader job failed:\n%s", job->log.c_str());
+        }
+        if (finished != 0)
+            job->status = finished > 0 ? ImPlatform_ShaderStatus_Ready : ImPlatform_ShaderStatus_Failed;
+    }
 #endif
     if (out_program)
         *out_program = job ? job->program : NULL;

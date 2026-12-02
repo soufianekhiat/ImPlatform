@@ -1436,6 +1436,13 @@ IMPLATFORM_API bool ImPlatform_PushRenderTarget(ImTextureID texture, bool clear)
     while (entry) { if (entry->tex == tex) break; entry = entry->next; }
     if (!entry) return false;
 
+    // Pushed while the frame renders (a draw callback): the caller mirrors the draws as render passes do (see
+    // ImPlatform_RunRenderPass, which sets the mirror itself), so shader parts undo it.
+    if (g_TargetDepth == 0 && g_CurrentDrawData)
+    {
+        g_PassMirror[0] = 1.0f;
+        g_PassMirror[1] = g_CurrentDrawData->DisplayPos.y * 2.0f + g_CurrentDrawData->DisplaySize.y;
+    }
     ImPlatform_SavedTarget_GL& saved = g_TargetStack[g_TargetDepth++];
     glGetIntegerv(GL_FRAMEBUFFER_BINDING, &saved.fbo);
     glGetIntegerv(GL_VIEWPORT, saved.viewport);
@@ -1461,6 +1468,8 @@ IMPLATFORM_API void ImPlatform_PopRenderTarget(void)
     if (!fbo || g_TargetDepth <= 0)
         return;
     ImPlatform_SavedTarget_GL& saved = g_TargetStack[--g_TargetDepth];
+    if (g_TargetDepth == 0)
+        g_PassMirror[0] = g_PassMirror[1] = 0.0f;
     fbo->Bind(GL_FRAMEBUFFER, (GLuint)saved.fbo);
     fbo->Delete(1, &saved.ownFbo);
     saved.ownFbo = 0;
@@ -1483,8 +1492,8 @@ IMPLATFORM_API void ImPlatform_GetCurrentTargetSize(unsigned int* width, unsigne
 
 // Window framebuffers are stored bottom-up: copies from them are flipped so `dst` reads top-down
 // like any texture. Pushed render textures drawn by ImPlatform_DrawQuadNow are already top-down.
-// shortcut: textures filled by Dear ImGui itself inside Begin/EndRenderToTexture stay bottom-up on GL,
-// so a copy from them comes out flipped; a flipped projection while rendering into them would fix it.
+// Dear ImGui's draws into a pushed render texture land bottom-up unless mirrored (render passes mirror them; callers
+// pushing from draw callbacks mirror their draws too).
 static inline int ImPlatform_Min3(int a, int b, int c) { int m = a < b ? a : b; return m < c ? m : c; }
 
 IMPLATFORM_API bool ImPlatform_CopyCurrentTarget(ImTextureID dst, int src_x, int src_y, int w, int h, int dst_x, int dst_y)
@@ -1905,6 +1914,7 @@ struct ImPlatform_ShaderProgramData_GL
     ImPlatform_UniformData_GL uniforms[8];  // Support up to 8 uniforms
     int uniform_count;
     int attrib_locations[3];                // ImDrawVert's pos, uv, col in this program, -1 when not read
+    const struct ImPlatform_ShaderData_GL* pending[2];  // Linked without waiting: its shaders, until ImPlatform_GL_FinishProgram
     // Raw parameter block, as on D3D11 (pixel constant buffer b1): uploaded to a
     // uniform buffer at binding 1 when the shader is activated.
     void*        cb_data;
@@ -1968,12 +1978,17 @@ struct ImPlatform_CallbackData_GL
     ImVec2 DisplaySize;
 };
 
+static bool g_GL_DeferStatus = false;     // See ImPlatform_GL_DeferStatus
+void ImPlatform_GL_DeferStatus(bool defer) { g_GL_DeferStatus = defer; }
+
 // Helper to compile a shader and check for errors
 static GLuint ImPlatform_CompileShader_GL(GLenum shader_type, const char* source)
 {
     GLuint shader = glCreateShader(shader_type);
     glShaderSource(shader, 1, &source, NULL);
     glCompileShader(shader);
+    if (g_GL_DeferStatus)
+        return shader;      // Checked by ImPlatform_GL_FinishProgram: asking now would wait for the driver.
 
     // Check for compilation errors
     GLint success;
@@ -2291,6 +2306,19 @@ IMPLATFORM_API ImPlatform_ShaderProgram ImPlatform_CreateShaderProgram(ImPlatfor
 
     // Create program
     GLuint program = glCreateProgram();
+    if (g_GL_DeferStatus)
+    {
+        glAttachShader(program, vs_data->shader_id);
+        glAttachShader(program, fs_data->shader_id);
+        glLinkProgram(program);
+        ImPlatform_ShaderProgramData_GL* pending = new ImPlatform_ShaderProgramData_GL();
+        pending->program_id = program;
+        pending->vertex_shader = vs_data->shader_id;
+        pending->fragment_shader = fs_data->shader_id;
+        pending->pending[0] = vs_data;
+        pending->pending[1] = fs_data;
+        return (ImPlatform_ShaderProgram)pending;
+    }
 
     // Hint the driver to produce a retrievable binary if we want to cache it.
     bool cache_enabled = (vs_data->cache_key && fs_data->cache_key);
@@ -2348,6 +2376,53 @@ IMPLATFORM_API ImPlatform_ShaderProgram ImPlatform_CreateShaderProgram(ImPlatfor
     ImPlatform_GL_FindAttributes(program, program_data->attrib_locations);
 
     return (ImPlatform_ShaderProgram)program_data;
+}
+
+int ImPlatform_GL_FinishProgram(ImPlatform_ShaderProgram program, ImGuiTextBuffer* log)
+{
+    ImPlatform_ShaderProgramData_GL* data = (ImPlatform_ShaderProgramData_GL*)program;
+    if (!data->pending[0])
+        return 1;
+    static int parallel = -1;   // KHR_parallel_shader_compile: whether the driver is done, asked without waiting
+    if (parallel < 0)
+    {
+        GLint count = 0;
+        glGetIntegerv(GL_NUM_EXTENSIONS, &count);
+        parallel = 0;
+        for (GLint i = 0; i < count && !parallel; i++)
+            if (const char* ext = (const char*)glGetStringi(GL_EXTENSIONS, (GLuint)i))
+                parallel = strstr(ext, "parallel_shader_compile") != NULL;    }
+    GLint done = GL_TRUE;
+    if (parallel)
+        glGetProgramiv(data->program_id, 0x91B1 /* GL_COMPLETION_STATUS_KHR */, &done);
+    if (!done)
+        return 0;
+    char info[4096];
+    const GLuint shaders[2] = { data->vertex_shader, data->fragment_shader };
+    for (int i = 0; i < 2; i++)
+    {
+        GLint ok = GL_FALSE;
+        glGetShaderiv(shaders[i], GL_COMPILE_STATUS, &ok);
+        if (!ok)
+        {
+            glGetShaderInfoLog(shaders[i], sizeof(info), NULL, info);
+            log->appendf("%s shader: Shader compilation failed: %s\n", i == 0 ? "vertex" : "fragment", info);
+            return -1;
+        }
+    }
+    GLint linked = GL_FALSE;
+    glGetProgramiv(data->program_id, GL_LINK_STATUS, &linked);
+    if (!linked)
+    {
+        glGetProgramInfoLog(data->program_id, sizeof(info), NULL, info);
+        log->appendf("program: Shader program linking failed: %s\n", info);
+        return -1;
+    }
+    ImPlatform_GL_BindBlocksByName(data->program_id, data->pending[0]);
+    ImPlatform_GL_BindBlocksByName(data->program_id, data->pending[1]);
+    ImPlatform_GL_FindAttributes(data->program_id, data->attrib_locations);
+    data->pending[0] = data->pending[1] = NULL;
+    return 1;
 }
 
 // Blend state set when the program is bound; Dear ImGui's reset callback restores its own.
