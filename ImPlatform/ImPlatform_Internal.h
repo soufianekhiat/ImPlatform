@@ -355,6 +355,13 @@ void ImPlatform_NotifyDpiChange(float new_scale);
 // wait, only the events already there); End is told whether there were events (a wait that ended early counts).
 double ImPlatform_Pacing_Begin(void);
 void ImPlatform_Pacing_End(bool had_events);
+#if IMPLATFORM_APP_SUPPORT_CURSOR
+// While a custom cursor or the relative mouse mode is on, Dear ImGui's backend is told not to change the cursor
+// (ImGuiConfigFlags_NoMouseCursorChange; the application's own setting comes back after). AddMotion adds to what
+// ImPlatform_ConsumeMouseMotion gives: the platform backends call it in the relative mode only.
+void ImPlatform_Cursor_Override(bool on);
+void ImPlatform_Cursor_AddMotion(float dx, float dy);
+#endif
 // The rectangles of ImPlatform_QueueRenderPassClearRects() for a width x height target, in whole pixels (x0, y0, x1, y1),
 // clamped, empty ones dropped (a 0 x 0 target: none); the list is emptied. Returns their count.
 int ImPlatform_TakePassClearRects(unsigned int width, unsigned int height, ImVector<ImVec4>* out);

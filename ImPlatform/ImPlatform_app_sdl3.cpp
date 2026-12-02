@@ -287,6 +287,63 @@ static void ImPlatform_SDL3_PenEvent(const SDL_Event& event)
 // ImPlatform API - PlatformEvents
 IMPLATFORM_API void ImPlatform_SetLiveResizeCallback(void (*)(void*), void*) {}     // Win32 only, see ImPlatform.h.
 
+#if IMPLATFORM_APP_SUPPORT_CURSOR
+static SDL_Cursor* g_Cursor = NULL;         // ImPlatform_SetCursor
+static SDL_Cursor* g_CursorBefore = NULL;   // The one Dear ImGui's backend had set, given back after
+static bool g_MouseRelative = false;        // ImPlatform_SetRelativeMouseMode: SDL's relative mode
+
+IMPLATFORM_API ImPlatform_Cursor ImPlatform_CreateCursor(const unsigned char* rgba, int width, int height, int hot_x, int hot_y)
+{
+    if (!rgba || width <= 0 || height <= 0)
+        return NULL;
+    SDL_Surface* surface = SDL_CreateSurfaceFrom(width, height, SDL_PIXELFORMAT_RGBA32, (void*)rgba, width * 4);
+    SDL_Cursor* cursor = surface ? SDL_CreateColorCursor(surface, hot_x, hot_y) : NULL;     // Copies the pixels
+    SDL_DestroySurface(surface);
+    return (ImPlatform_Cursor)cursor;
+}
+
+IMPLATFORM_API void ImPlatform_DestroyCursor(ImPlatform_Cursor cursor)
+{
+    if (cursor && (SDL_Cursor*)cursor == g_Cursor)
+        ImPlatform_SetCursor(NULL);
+    if (cursor)
+        SDL_DestroyCursor((SDL_Cursor*)cursor);
+}
+
+// SDL's cursor is global. Dear ImGui's backend sets a cursor only when the shape changes: the one it had set comes back.
+IMPLATFORM_API void ImPlatform_SetCursor(ImPlatform_Cursor cursor)
+{
+    if ((SDL_Cursor*)cursor == g_Cursor)
+        return;
+    if (!g_Cursor)
+        g_CursorBefore = SDL_GetCursor();
+    g_Cursor = (SDL_Cursor*)cursor;
+    if (g_Cursor || g_CursorBefore)
+        SDL_SetCursor(g_Cursor ? g_Cursor : g_CursorBefore);
+    ImPlatform_Cursor_Override(g_Cursor || g_MouseRelative);
+}
+
+IMPLATFORM_API bool ImPlatform_SetRelativeMouseMode(bool relative)
+{
+    if (!g_AppData.pWindow)
+        return false;
+    if (relative == g_MouseRelative)
+        return true;
+    if (!SDL_SetWindowRelativeMouseMode(g_AppData.pWindow, relative))
+        return false;
+    g_MouseRelative = relative;
+    if (!relative)
+        ImPlatform_ConsumeMouseMotion(NULL, NULL);
+    ImPlatform_Cursor_Override(g_Cursor || g_MouseRelative);
+    return true;
+}
+
+IMPLATFORM_API bool ImPlatform_GetRelativeMouseMode(void)
+{
+    return g_MouseRelative;
+}
+#endif // IMPLATFORM_APP_SUPPORT_CURSOR
+
 IMPLATFORM_API bool ImPlatform_PlatformEvents(void)
 {
     SDL_Event event;
@@ -297,6 +354,10 @@ IMPLATFORM_API bool ImPlatform_PlatformEvents(void)
     {
         events = true;
         ImGui_ImplSDL3_ProcessEvent(&event);
+#if IMPLATFORM_APP_SUPPORT_CURSOR
+        if (event.type == SDL_EVENT_MOUSE_MOTION && g_MouseRelative)
+            ImPlatform_Cursor_AddMotion((float)event.motion.xrel, (float)event.motion.yrel);
+#endif
         if (event.type >= SDL_EVENT_PEN_PROXIMITY_IN && event.type <= SDL_EVENT_PEN_AXIS)
             ImPlatform_SDL3_PenEvent(event);
         if (event.type >= SDL_EVENT_FINGER_DOWN && event.type <= SDL_EVENT_FINGER_CANCELED)

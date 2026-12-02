@@ -323,6 +323,11 @@
     #endif
 #endif
 
+// Custom cursors and the relative mouse mode: the desktop platform backends.
+#ifndef IMPLATFORM_APP_SUPPORT_CURSOR
+    #define IMPLATFORM_APP_SUPPORT_CURSOR IMPLATFORM_APP_SUPPORT_WINDOW_STATE
+#endif
+
 // Predefined target combinations
 #define IM_TARGET_WIN32_DX10        ( IM_PLATFORM_WIN32 | IM_GFX_DIRECTX10 )
 #define IM_TARGET_WIN32_DX11        ( IM_PLATFORM_WIN32 | IM_GFX_DIRECTX11 )
@@ -1606,6 +1611,34 @@ IMPLATFORM_API void ImPlatform_SetWindowRect(int x, int y, int width, int height
 #endif // IMPLATFORM_APP_SUPPORT_WINDOW_STATE
 
 // ============================================================================
+// Mouse Cursor API
+// ============================================================================
+
+#if IMPLATFORM_APP_SUPPORT_CURSOR
+
+typedef struct ImPlatform_Cursor_t* ImPlatform_Cursor;
+
+// A cursor from RGBA8 pixels, rows top-down, the pixels copied; (hot_x, hot_y) is the pixel that points. NULL when it
+// could not be made. On macOS a pixel is a point.
+IMPLATFORM_API ImPlatform_Cursor ImPlatform_CreateCursor(const unsigned char* rgba, int width, int height, int hot_x, int hot_y);
+IMPLATFORM_API void ImPlatform_DestroyCursor(ImPlatform_Cursor cursor);
+
+// Shows `cursor` over the application's windows in place of Dear ImGui's cursor shapes, until NULL gives them back.
+// Cheap to call every frame (e.g. while an item is hovered). To hide the cursor: ImGui::SetMouseCursor(ImGuiMouseCursor_None).
+IMPLATFORM_API void ImPlatform_SetCursor(ImPlatform_Cursor cursor);
+
+// Relative mouse mode, for a camera or a 3D view: the cursor is hidden and held in the window, and the mouse's motion
+// is read with ImPlatform_ConsumeMouseMotion. Returns false when the system refuses it.
+IMPLATFORM_API bool ImPlatform_SetRelativeMouseMode(bool relative);
+IMPLATFORM_API bool ImPlatform_GetRelativeMouseMode(void);
+
+// The mouse's motion in the relative mode since the previous call (0 outside it), in pixels; without the system's
+// acceleration where it gives raw motion (Windows raw input, GLFW's raw mouse motion, SDL's relative mode).
+IMPLATFORM_API void ImPlatform_ConsumeMouseMotion(float* dx, float* dy);
+
+#endif // IMPLATFORM_APP_SUPPORT_CURSOR
+
+// ============================================================================
 // Drag-and-Drop API (drags that come from other applications)
 // ============================================================================
 
@@ -2190,6 +2223,40 @@ void ImPlatform_Pacing_End(bool had_events)
     else if (g_BusyFrames > 0)
         g_BusyFrames--;
 }
+
+#if IMPLATFORM_APP_SUPPORT_CURSOR
+static float g_MouseMotion[2] = {};
+static bool  g_CursorOverride = false;
+static bool  g_CursorFlagBefore = false;    // The application's own ImGuiConfigFlags_NoMouseCursorChange
+
+void ImPlatform_Cursor_Override(bool on)
+{
+    if (on == g_CursorOverride || !ImGui::GetCurrentContext())
+        return;
+    ImGuiIO& io = ImGui::GetIO();
+    if (on)
+    {
+        g_CursorFlagBefore = (io.ConfigFlags & ImGuiConfigFlags_NoMouseCursorChange) != 0;
+        io.ConfigFlags |= ImGuiConfigFlags_NoMouseCursorChange;
+    }
+    else if (!g_CursorFlagBefore)
+        io.ConfigFlags &= ~ImGuiConfigFlags_NoMouseCursorChange;
+    g_CursorOverride = on;
+}
+
+void ImPlatform_Cursor_AddMotion(float dx, float dy)
+{
+    g_MouseMotion[0] += dx;
+    g_MouseMotion[1] += dy;
+}
+
+IMPLATFORM_API void ImPlatform_ConsumeMouseMotion(float* dx, float* dy)
+{
+    if (dx) *dx = g_MouseMotion[0];
+    if (dy) *dy = g_MouseMotion[1];
+    g_MouseMotion[0] = g_MouseMotion[1] = 0.0f;
+}
+#endif
 
 // ============================================================================
 // File Drop Callback Implementation

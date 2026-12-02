@@ -26,6 +26,10 @@ static DWORD g_FullscreenStyle = 0;     // The window's style before it went ful
 static void (*g_LiveResize)(void*) = NULL;
 static void* g_LiveResizeData = NULL;
 static bool g_InSizeMove = false, g_InLiveResize = false;
+#if IMPLATFORM_APP_SUPPORT_CURSOR
+static HCURSOR g_Cursor = NULL;         // ImPlatform_SetCursor
+static bool g_MouseRelative = false;    // ImPlatform_SetRelativeMouseMode: raw input to the main window
+#endif
 static void LiveResizeFrame()
 {
     if (g_LiveResize == NULL || !g_InSizeMove || g_InLiveResize)
@@ -248,6 +252,19 @@ static LRESULT WINAPI WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam)
         }
 #endif // IMPLATFORM_APP_SUPPORT_DROP_FILE
 
+#if IMPLATFORM_APP_SUPPORT_CURSOR
+    case WM_INPUT:      // The relative mouse mode's motion; DefWindowProc then frees the input
+        if (g_MouseRelative)
+        {
+            RAWINPUT raw = {};
+            UINT size = sizeof(raw);
+            if (::GetRawInputData((HRAWINPUT)lParam, RID_INPUT, &raw, &size, sizeof(RAWINPUTHEADER)) != (UINT)-1 &&
+                raw.header.dwType == RIM_TYPEMOUSE && !(raw.data.mouse.usFlags & MOUSE_MOVE_ABSOLUTE))
+                ImPlatform_Cursor_AddMotion((float)raw.data.mouse.lLastX, (float)raw.data.mouse.lLastY);
+        }
+        break;
+#endif
+
     case WM_DESTROY:
         ::PostQuitMessage(0);
         return 0;
@@ -378,6 +395,117 @@ IMPLATFORM_API void ImPlatform_SetLiveResizeCallback(void (*callback)(void* user
     g_LiveResizeData = user_data;
 }
 
+#if IMPLATFORM_APP_SUPPORT_CURSOR
+// The main window and Dear ImGui's have no class cursor: what SetCursor sets holds until a window sets another. The
+// cursor is a shared resource: only set over a window of this thread (in its client area for a custom cursor).
+static void ImPlatform_Win32_UpdateCursor(void)
+{
+    POINT pos = {};
+    if (!::GetCursorPos(&pos))
+        return;
+    HWND under = ::WindowFromPoint(pos);
+    if (!under || ::GetWindowThreadProcessId(under, NULL) != ::GetCurrentThreadId())
+        return;
+    const LRESULT hit = ::SendMessageW(under, WM_NCHITTEST, 0, MAKELPARAM(pos.x, pos.y));
+    if (!g_Cursor && !g_MouseRelative)
+        ::SendMessageW(under, WM_SETCURSOR, (WPARAM)under, MAKELPARAM(hit, WM_MOUSEMOVE));     // Dear ImGui's shape back
+    else if (hit == HTCLIENT)
+        ::SetCursor(g_MouseRelative ? NULL : g_Cursor);
+}
+
+IMPLATFORM_API ImPlatform_Cursor ImPlatform_CreateCursor(const unsigned char* rgba, int width, int height, int hot_x, int hot_y)
+{
+    if (!rgba || width <= 0 || height <= 0)
+        return NULL;
+    BITMAPV5HEADER header = {};
+    header.bV5Size = sizeof(header);
+    header.bV5Width = width;
+    header.bV5Height = -height;         // Top-down
+    header.bV5Planes = 1;
+    header.bV5BitCount = 32;
+    header.bV5Compression = BI_BITFIELDS;
+    header.bV5RedMask = 0x00FF0000;
+    header.bV5GreenMask = 0x0000FF00;
+    header.bV5BlueMask = 0x000000FF;
+    header.bV5AlphaMask = 0xFF000000;
+    void* bits = NULL;
+    HDC dc = ::GetDC(NULL);
+    HBITMAP color = ::CreateDIBSection(dc, (BITMAPINFO*)&header, DIB_RGB_COLORS, &bits, NULL, 0);
+    ::ReleaseDC(NULL, dc);
+    HBITMAP mask = ::CreateBitmap(width, height, 1, 1, NULL);  // Unused with an alpha channel, but required
+    HCURSOR cursor = NULL;
+    if (color && mask && bits)
+    {
+        unsigned char* bgra = (unsigned char*)bits;
+        for (int i = 0; i < width * height; i++)
+        {
+            bgra[i * 4 + 0] = rgba[i * 4 + 2];
+            bgra[i * 4 + 1] = rgba[i * 4 + 1];
+            bgra[i * 4 + 2] = rgba[i * 4 + 0];
+            bgra[i * 4 + 3] = rgba[i * 4 + 3];
+        }
+        ICONINFO info = {};
+        info.fIcon = FALSE;
+        info.xHotspot = (DWORD)hot_x;
+        info.yHotspot = (DWORD)hot_y;
+        info.hbmMask = mask;
+        info.hbmColor = color;
+        cursor = (HCURSOR)::CreateIconIndirect(&info);
+    }
+    if (color)
+        ::DeleteObject(color);
+    if (mask)
+        ::DeleteObject(mask);
+    return (ImPlatform_Cursor)cursor;
+}
+
+IMPLATFORM_API void ImPlatform_DestroyCursor(ImPlatform_Cursor cursor)
+{
+    if (cursor && (HCURSOR)cursor == g_Cursor)
+        ImPlatform_SetCursor(NULL);
+    if (cursor)
+        ::DestroyCursor((HCURSOR)cursor);
+}
+
+IMPLATFORM_API void ImPlatform_SetCursor(ImPlatform_Cursor cursor)
+{
+    if ((HCURSOR)cursor == g_Cursor)
+        return;
+    g_Cursor = (HCURSOR)cursor;
+    ImPlatform_Cursor_Override(g_Cursor || g_MouseRelative);
+    ImPlatform_Win32_UpdateCursor();
+}
+
+// Raw input gives the mouse's motion without acceleration; the hidden cursor is clipped to the client area while the
+// window is in the foreground (the system drops the clip when another window is activated).
+IMPLATFORM_API bool ImPlatform_SetRelativeMouseMode(bool relative)
+{
+    if (relative == g_MouseRelative)
+        return true;
+    RAWINPUTDEVICE device = {};
+    device.usUsagePage = 0x01;          // Generic desktop
+    device.usUsage = 0x02;              // Mouse
+    device.dwFlags = relative ? 0 : RIDEV_REMOVE;
+    device.hwndTarget = relative ? g_AppData.hWnd : NULL;
+    if (!g_AppData.hWnd || !::RegisterRawInputDevices(&device, 1, sizeof(device)))
+        return false;
+    g_MouseRelative = relative;
+    if (!relative)
+    {
+        ::ClipCursor(NULL);
+        ImPlatform_ConsumeMouseMotion(NULL, NULL);
+    }
+    ImPlatform_Cursor_Override(g_Cursor || g_MouseRelative);
+    ImPlatform_Win32_UpdateCursor();
+    return true;
+}
+
+IMPLATFORM_API bool ImPlatform_GetRelativeMouseMode(void)
+{
+    return g_MouseRelative;
+}
+#endif // IMPLATFORM_APP_SUPPORT_CURSOR
+
 IMPLATFORM_API bool ImPlatform_PlatformEvents(void)
 {
     MSG msg;
@@ -393,6 +521,17 @@ IMPLATFORM_API bool ImPlatform_PlatformEvents(void)
             g_AppData.bDone = true;
     }
     ImPlatform_Pacing_End(events);
+
+#if IMPLATFORM_APP_SUPPORT_CURSOR
+    if (g_Cursor || g_MouseRelative)
+        ImPlatform_Win32_UpdateCursor();
+    RECT client = {};
+    if (g_MouseRelative && ::GetForegroundWindow() == g_AppData.hWnd && ::GetClientRect(g_AppData.hWnd, &client))
+    {
+        ::MapWindowPoints(g_AppData.hWnd, NULL, (POINT*)&client, 2);
+        ::ClipCursor(&client);
+    }
+#endif
 
     if (g_AppData.bDone)
         return false;

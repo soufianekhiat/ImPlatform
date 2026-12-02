@@ -1670,6 +1670,26 @@ static void GestureDemo()
 }
 
 // The "Platform" window: frame pacing (vsync, idle wait, frame rate limit).
+#if IMPLATFORM_APP_SUPPORT_CURSOR
+// A 32 x 32 crosshair cursor, red with a black outline, its hot spot at the center
+static ImPlatform_Cursor CreateCrosshairCursor()
+{
+	static unsigned char rgba[ 32 * 32 * 4 ];
+	for ( int y = 0; y < 32; ++y )
+		for ( int x = 0; x < 32; ++x )
+		{
+			const int dx = x < 16 ? 16 - x : x - 16, dy = y < 16 ? 16 - y : y - 16;
+			const bool line = ( dx <= 1 || dy <= 1 ) && ( dx > 3 || dy > 3 );
+			const bool edge = !line && ( dx <= 2 || dy <= 2 ) && ( dx > 2 || dy > 2 );
+			unsigned char* p = rgba + ( y * 32 + x ) * 4;
+			p[ 0 ] = line ? 255 : 0;
+			p[ 1 ] = p[ 2 ] = 0;
+			p[ 3 ] = line || edge ? 255 : 0;
+		}
+	return ImPlatform_CreateCursor( rgba, 32, 32, 16, 16 );
+}
+#endif
+
 static void PlatformDemo()
 {
 	static bool vsync = true;
@@ -1688,6 +1708,23 @@ static void PlatformDemo()
 		if ( ImGui::SliderFloat( "Max frame rate (0: none)", &max_fps, 0.0f, 240.0f, "%.0f" ) )
 			ImPlatform_SetMaxFrameRate( max_fps );
 		ImGui::Text( "%.1f frames per second", ImGui::GetIO().Framerate );
+#if IMPLATFORM_APP_SUPPORT_CURSOR
+		ImGui::SeparatorText( "Cursor" );
+		static ImPlatform_Cursor crosshair = CreateCrosshairCursor();
+		ImGui::Button( "Hover for a custom cursor", ImPlatform_EmToVec2( 14.0f, 3.0f ) );
+		ImPlatform_SetCursor( ImGui::IsItemHovered() ? crosshair : NULL );
+		static float motion[ 2 ] = {};
+		bool relative = ImPlatform_GetRelativeMouseMode();
+		if ( ImGui::Checkbox( "Relative mouse (Escape leaves)", &relative ) && ImPlatform_SetRelativeMouseMode( relative ) )
+			motion[ 0 ] = motion[ 1 ] = 0.0f;
+		if ( relative && ImGui::IsKeyPressed( ImGuiKey_Escape ) )
+			ImPlatform_SetRelativeMouseMode( false );
+		float dx = 0.0f, dy = 0.0f;
+		ImPlatform_ConsumeMouseMotion( &dx, &dy );
+		motion[ 0 ] += dx;
+		motion[ 1 ] += dy;
+		ImGui::Text( "Motion: %.0f, %.0f", motion[ 0 ], motion[ 1 ] );
+#endif
 	}
 	ImGui::End();
 }
@@ -1695,6 +1732,41 @@ static void PlatformDemo()
 #ifndef __EMSCRIPTEN__
 #include <chrono>
 #include <thread>
+#if IMPLATFORM_APP_SUPPORT_CURSOR
+// --cursor-test: a cursor is made and set, and Dear ImGui's backend is kept from changing the cursor until it is unset;
+// the relative mouse mode goes on and off (where the system allows it) with the same effect. The application's own
+// ImGuiConfigFlags_NoMouseCursorChange is left as it was. Exit code: 0 pass, 1 fail.
+static int ImPlatformDemo_CursorTest()
+{
+	const auto owned = [] { return ( ImGui::GetIO().ConfigFlags & ImGuiConfigFlags_NoMouseCursorChange ) != 0; };
+	const auto frames = [] { for ( int i = 0; i < 5; ++i ) ImPlatform_PlatformEvents(); };
+	ImPlatform_Cursor cursor = CreateCrosshairCursor();
+	ImPlatform_SetCursor( cursor );
+	frames();
+	const bool set = cursor && owned();
+	ImPlatform_SetCursor( NULL );
+	const bool unset = !owned();
+	const bool relative = ImPlatform_SetRelativeMouseMode( true );
+	frames();
+	const bool relative_on = !relative || ( ImPlatform_GetRelativeMouseMode() && owned() );
+	ImPlatform_SetRelativeMouseMode( false );
+	float dx = 1.0f, dy = 1.0f;
+	ImPlatform_ConsumeMouseMotion( &dx, &dy );
+	const bool relative_off = !ImPlatform_GetRelativeMouseMode() && !owned() && dx == 0.0f && dy == 0.0f;
+	// The application's own setting survives
+	ImGui::GetIO().ConfigFlags |= ImGuiConfigFlags_NoMouseCursorChange;
+	ImPlatform_SetCursor( cursor );
+	ImPlatform_SetCursor( NULL );
+	const bool kept = owned();
+	ImGui::GetIO().ConfigFlags &= ~ImGuiConfigFlags_NoMouseCursorChange;
+	ImPlatform_DestroyCursor( cursor );
+	const bool ok = set && unset && relative_on && relative_off && kept;
+	printf( "cursor %d, unset %d, relative mode %s %d %d, own flag kept %d\n%s\n", (int)set, (int)unset, relative ? "on" : "refused", (int)relative_on,
+			(int)relative_off, (int)kept, ok ? "PASS" : "FAIL" );
+	return ok ? 0 : 1;
+}
+#endif
+
 // --idle-test: the frame pacing of ImPlatform_PlatformEvents, without frames. 20 calls at 50 frames per second take
 // 0.4 s; with a 0.5 s idle timeout a call waits that long once the busy calls are over; with a 5 s one, a wake up from
 // another thread 0.3 s into the wait ends it. Exit code: 0 pass, 1 fail.
@@ -2534,6 +2606,10 @@ int main( int argc, char** argv )
 	if ( argc > 1 && strcmp( argv[ 1 ], "--window-test" ) == 0 )
 		return ImPlatformDemo_WindowTest();
 #ifndef __EMSCRIPTEN__
+#if IMPLATFORM_APP_SUPPORT_CURSOR
+	if ( argc > 1 && strcmp( argv[ 1 ], "--cursor-test" ) == 0 )
+		return ImPlatformDemo_CursorTest();
+#endif
 	if ( argc > 1 && strcmp( argv[ 1 ], "--idle-test" ) == 0 )
 		return ImPlatformDemo_IdleTest();
 #endif

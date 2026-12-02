@@ -519,6 +519,25 @@ if (ImGui::IsMouseDragging(ImGuiMouseButton_Left) && !ImGui::IsWindowHovered(ImG
 }
 ```
 
+#### Mouse Cursor
+
+```cpp
+// When IMPLATFORM_APP_SUPPORT_CURSOR is enabled (Win32, GLFW, SDL2, SDL3, Cocoa; not the web build)
+ImPlatform_Cursor brush = ImPlatform_CreateCursor(rgba, 32, 32, 16, 16);   // RGBA8, rows top-down, hot spot
+ImGui::Button("Canvas", size);
+ImPlatform_SetCursor(ImGui::IsItemHovered() ? brush : NULL);  // NULL: Dear ImGui's shapes again; cheap every frame
+ImPlatform_DestroyCursor(brush);
+
+// Relative mode for a 3D view: the cursor is hidden and held in the window, the motion is read each frame
+ImPlatform_SetRelativeMouseMode(true);
+float dx, dy;
+ImPlatform_ConsumeMouseMotion(&dx, &dy);    // Raw input on Windows, raw motion with GLFW 3.3+, SDL's relative mode
+```
+
+A hidden cursor is Dear ImGui's own: `ImGui::SetMouseCursor(ImGuiMouseCursor_None)`. While a custom cursor or the
+relative mode is on, ImPlatform sets `ImGuiConfigFlags_NoMouseCursorChange` (the application's own setting comes back
+after).
+
 #### Window State, System Theme, Clipboard Images
 
 ```cpp

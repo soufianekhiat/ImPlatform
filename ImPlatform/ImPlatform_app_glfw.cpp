@@ -197,6 +197,59 @@ IMPLATFORM_API bool ImPlatform_PlatformContinue(void)
 // ImPlatform API - PlatformEvents
 IMPLATFORM_API void ImPlatform_SetLiveResizeCallback(void (*)(void*), void*) {}     // Win32 only, see ImPlatform.h.
 
+#if IMPLATFORM_APP_SUPPORT_CURSOR
+static GLFWcursor* g_Cursor = NULL;         // ImPlatform_SetCursor
+static bool g_MouseRelative = false;        // ImPlatform_SetRelativeMouseMode: GLFW's disabled cursor
+static double g_MouseLast[2] = {};          // Its position at the previous frame
+
+IMPLATFORM_API ImPlatform_Cursor ImPlatform_CreateCursor(const unsigned char* rgba, int width, int height, int hot_x, int hot_y)
+{
+    if (!rgba || width <= 0 || height <= 0)
+        return NULL;
+    GLFWimage image = { width, height, (unsigned char*)rgba };     // Copied by GLFW
+    return (ImPlatform_Cursor)glfwCreateCursor(&image, hot_x, hot_y);
+}
+
+IMPLATFORM_API void ImPlatform_DestroyCursor(ImPlatform_Cursor cursor)
+{
+    if (cursor && (GLFWcursor*)cursor == g_Cursor)
+        ImPlatform_SetCursor(NULL);
+    if (cursor)
+        glfwDestroyCursor((GLFWcursor*)cursor);
+}
+
+// Set on the windows by ImPlatform_PlatformEvents; Dear ImGui's backend sets its own again each frame once it is NULL.
+IMPLATFORM_API void ImPlatform_SetCursor(ImPlatform_Cursor cursor)
+{
+    g_Cursor = (GLFWcursor*)cursor;
+    ImPlatform_Cursor_Override(g_Cursor || g_MouseRelative);
+}
+
+IMPLATFORM_API bool ImPlatform_SetRelativeMouseMode(bool relative)
+{
+    if (!g_AppData.pWindow)
+        return false;
+    if (relative == g_MouseRelative)
+        return true;
+    glfwSetInputMode(g_AppData.pWindow, GLFW_CURSOR, relative ? GLFW_CURSOR_DISABLED : GLFW_CURSOR_NORMAL);
+#ifdef GLFW_RAW_MOUSE_MOTION    // GLFW 3.3
+    if (glfwRawMouseMotionSupported())
+        glfwSetInputMode(g_AppData.pWindow, GLFW_RAW_MOUSE_MOTION, relative ? GLFW_TRUE : GLFW_FALSE);
+#endif
+    glfwGetCursorPos(g_AppData.pWindow, &g_MouseLast[0], &g_MouseLast[1]);
+    g_MouseRelative = relative;
+    if (!relative)
+        ImPlatform_ConsumeMouseMotion(NULL, NULL);
+    ImPlatform_Cursor_Override(g_Cursor || g_MouseRelative);
+    return true;
+}
+
+IMPLATFORM_API bool ImPlatform_GetRelativeMouseMode(void)
+{
+    return g_MouseRelative;
+}
+#endif // IMPLATFORM_APP_SUPPORT_CURSOR
+
 IMPLATFORM_API bool ImPlatform_PlatformEvents(void)
 {
     // GLFW does not tell whether there were events: a wait that ended early counts as one.
@@ -213,6 +266,23 @@ IMPLATFORM_API bool ImPlatform_PlatformEvents(void)
         glfwPollEvents();
     ImPlatform_Pacing_End(events);
     ImPlatform_Native_Pump();
+
+#if IMPLATFORM_APP_SUPPORT_CURSOR
+    // The relative mode's motion: the disabled cursor's position moves without bound
+    if (g_MouseRelative)
+    {
+        double x = 0.0, y = 0.0;
+        glfwGetCursorPos(g_AppData.pWindow, &x, &y);
+        ImPlatform_Cursor_AddMotion((float)(x - g_MouseLast[0]), (float)(y - g_MouseLast[1]));
+        g_MouseLast[0] = x;
+        g_MouseLast[1] = y;
+    }
+    // A custom cursor on every window, Dear ImGui's platform windows as they come
+    if (g_Cursor && ImGui::GetCurrentContext())
+        for (ImGuiViewport* viewport : ImGui::GetPlatformIO().Viewports)
+            if (viewport->PlatformHandle)
+                glfwSetCursor((GLFWwindow*)viewport->PlatformHandle, g_Cursor);
+#endif
 
 #ifndef __EMSCRIPTEN__
     // Handle minimize

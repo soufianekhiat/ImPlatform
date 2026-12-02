@@ -136,6 +136,68 @@ IMPLATFORM_API bool ImPlatform_PlatformContinue(void)
 
 // ImPlatform API - PlatformEvents. The events waiting are handed to the application object, which runs the monitor of
 // imgui_impl_osx and the window's own handling (close, resize, miniaturize).
+// Cursors. A created cursor is retained by the handle; the arrow comes back from imgui_impl_osx, which compares its
+// cursor with the current one each frame.
+static void* g_Cursor = NULL;           // ImPlatform_SetCursor: an NSCursor
+static bool g_MouseRelative = false;    // ImPlatform_SetRelativeMouseMode: the cursor detached from the mouse
+
+IMPLATFORM_API ImPlatform_Cursor ImPlatform_CreateCursor(const unsigned char* rgba, int width, int height, int hot_x, int hot_y)
+{
+    if (!rgba || width <= 0 || height <= 0)
+        return NULL;
+    @autoreleasepool {
+        NSBitmapImageRep* rep = [[NSBitmapImageRep alloc] initWithBitmapDataPlanes:NULL pixelsWide:width pixelsHigh:height bitsPerSample:8
+                                                                   samplesPerPixel:4 hasAlpha:YES isPlanar:NO colorSpaceName:NSDeviceRGBColorSpace
+                                                                      bitmapFormat:NSBitmapFormatAlphaNonpremultiplied bytesPerRow:width * 4 bitsPerPixel:32];
+        if (!rep || !rep.bitmapData)
+            return NULL;
+        memcpy(rep.bitmapData, rgba, (size_t)width * height * 4);
+        NSImage* image = [[NSImage alloc] initWithSize:NSMakeSize(width, height)];
+        [image addRepresentation:rep];
+        NSCursor* cursor = [[NSCursor alloc] initWithImage:image hotSpot:NSMakePoint(hot_x, hot_y)];
+        return cursor ? (ImPlatform_Cursor)CFBridgingRetain(cursor) : NULL;
+    }
+}
+
+IMPLATFORM_API void ImPlatform_DestroyCursor(ImPlatform_Cursor cursor)
+{
+    if (cursor && (void*)cursor == g_Cursor)
+        ImPlatform_SetCursor(NULL);
+    if (cursor)
+        CFRelease((CFTypeRef)cursor);
+}
+
+IMPLATFORM_API void ImPlatform_SetCursor(ImPlatform_Cursor cursor)
+{
+    g_Cursor = (void*)cursor;
+    if (cursor)
+        [(__bridge NSCursor*)g_Cursor set];
+    ImPlatform_Cursor_Override(g_Cursor || g_MouseRelative);
+}
+
+IMPLATFORM_API bool ImPlatform_SetRelativeMouseMode(bool relative)
+{
+    if (relative == g_MouseRelative)
+        return true;
+    if (CGAssociateMouseAndMouseCursorPosition(relative ? false : true) != kCGErrorSuccess)
+        return false;
+    if (relative)
+        [NSCursor hide];
+    else
+    {
+        [NSCursor unhide];
+        ImPlatform_ConsumeMouseMotion(NULL, NULL);
+    }
+    g_MouseRelative = relative;
+    ImPlatform_Cursor_Override(g_Cursor || g_MouseRelative);
+    return true;
+}
+
+IMPLATFORM_API bool ImPlatform_GetRelativeMouseMode(void)
+{
+    return g_MouseRelative;
+}
+
 IMPLATFORM_API bool ImPlatform_PlatformEvents(void)
 {
     @autoreleasepool {
@@ -150,10 +212,16 @@ IMPLATFORM_API bool ImPlatform_PlatformEvents(void)
                 break;
             events = true;
             until = [NSDate distantPast];
+            if (g_MouseRelative && (event.type == NSEventTypeMouseMoved || event.type == NSEventTypeLeftMouseDragged ||
+                                    event.type == NSEventTypeRightMouseDragged || event.type == NSEventTypeOtherMouseDragged))
+                ImPlatform_Cursor_AddMotion((float)event.deltaX, (float)event.deltaY);
             [NSApp sendEvent:event];
         }
         ImPlatform_Pacing_End(events);
         ImPlatform_Native_Pump();
+        NSCursor* cursor = (__bridge NSCursor*)g_Cursor;
+        if (cursor && NSCursor.currentCursor != cursor)    // AppKit sets the arrow back over a window's edges
+            [cursor set];
 
         if (g_Window.miniaturized)
         {
