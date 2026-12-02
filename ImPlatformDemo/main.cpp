@@ -1690,6 +1690,19 @@ static ImPlatform_Cursor CreateCrosshairCursor()
 }
 #endif
 
+#if IMPLATFORM_APP_SUPPORT_FILE_DIALOG
+// The paths of the last file dialog, shown by the Platform window
+static ImGuiTextBuffer g_DialogResult;
+static void DialogResult( void*, const char* const* paths, int count )
+{
+	g_DialogResult.clear();
+	if ( count == 0 )
+		g_DialogResult.append( "(canceled)" );
+	for ( int i = 0; i < count; ++i )
+		g_DialogResult.appendf( "%s\n", paths[ i ] );
+}
+#endif
+
 static void PlatformDemo()
 {
 	static bool vsync = true;
@@ -1724,6 +1737,22 @@ static void PlatformDemo()
 		motion[ 0 ] += dx;
 		motion[ 1 ] += dy;
 		ImGui::Text( "Motion: %.0f, %.0f", motion[ 0 ], motion[ 1 ] );
+#endif
+#if IMPLATFORM_APP_SUPPORT_FILE_DIALOG
+		ImGui::SeparatorText( "File dialogs" );
+		static const ImPlatform_FileFilter filters[] = { { "Images", "png;jpg;jpeg" }, { "Text", "txt;md" }, { "All files", "*" } };
+		if ( ImGui::Button( "Open..." ) )
+			ImPlatform_ShowFileDialog( ImPlatform_FileDialog_OpenFile, "Open a file", filters, 3, NULL, DialogResult, NULL );
+		ImGui::SameLine();
+		if ( ImGui::Button( "Open files..." ) )
+			ImPlatform_ShowFileDialog( ImPlatform_FileDialog_OpenFiles, "Open files", filters, 3, NULL, DialogResult, NULL );
+		ImGui::SameLine();
+		if ( ImGui::Button( "Save..." ) )
+			ImPlatform_ShowFileDialog( ImPlatform_FileDialog_SaveFile, "Save a file", filters + 1, 2, "untitled.txt", DialogResult, NULL );
+		ImGui::SameLine();
+		if ( ImGui::Button( "Folder..." ) )
+			ImPlatform_ShowFileDialog( ImPlatform_FileDialog_OpenFolder, "Choose a folder", NULL, 0, NULL, DialogResult, NULL );
+		ImGui::TextUnformatted( g_DialogResult.begin(), g_DialogResult.end() );
 #endif
 	}
 	ImGui::End();
@@ -1764,6 +1793,88 @@ static int ImPlatformDemo_CursorTest()
 	printf( "cursor %d, unset %d, relative mode %s %d %d, own flag kept %d\n%s\n", (int)set, (int)unset, relative ? "on" : "refused", (int)relative_on,
 			(int)relative_off, (int)kept, ok ? "PASS" : "FAIL" );
 	return ok ? 0 : 1;
+}
+#endif
+
+#if IMPLATFORM_APP_SUPPORT_FILE_DIALOG
+// --file-dialog-test. Windows: a Save dialog is accepted with the name it was given, an Open dialog is canceled, each
+// by a thread that finds the dialog by its title and presses its button. Linux: an Open dialog through the desktop
+// portal, answered by a person (or a test's portal) within a minute. macOS: unsupported, its dialog cannot be driven
+// from the process. Exit code: 0 pass, 1 fail, 2 unsupported.
+static int ImPlatformDemo_FileDialogTest()
+{
+#if IM_CURRENT_PLATFORM == IM_PLATFORM_WIN32 || ( defined( _WIN32 ) && ( IM_CURRENT_PLATFORM == IM_PLATFORM_GLFW || IM_CURRENT_PLATFORM == IM_PLATFORM_SDL2 || IM_CURRENT_PLATFORM == IM_PLATFORM_SDL3 ) )
+	struct Result { int count = -1; char path[ 1024 ] = {}; };
+	const auto store = []( void* user_data, const char* const* paths, int count )
+	{
+		Result* result = (Result*)user_data;
+		result->count = count;
+		if ( count > 0 )
+			snprintf( result->path, sizeof( result->path ), "%s", paths[ 0 ] );
+	};
+	const auto press = []( const wchar_t* title, WPARAM button )
+	{
+		return std::thread( [ title, button ]
+		{
+			for ( int i = 0; i < 600; ++i )	// The first dialog of a session can take seconds to come
+			{
+				std::this_thread::sleep_for( std::chrono::milliseconds( 50 ) );
+				if ( HWND dialog = FindWindowW( L"#32770", title ) )
+				{
+					std::this_thread::sleep_for( std::chrono::milliseconds( 300 ) );   // The dialog fills itself in first
+					PostMessageW( dialog, WM_COMMAND, button, 0 );
+					return;
+				}
+			}
+		} );
+	};
+	char folder[ MAX_PATH ] = {};
+	GetTempPathA( MAX_PATH, folder );
+	char expected[ MAX_PATH + 64 ];
+	snprintf( expected, sizeof( expected ), "%simplatform_dialog_test.txt", folder );
+	DeleteFileA( expected );
+	const ImPlatform_FileFilter text[] = { { "Text", "txt" } };
+
+	Result saved;
+	std::thread saver = press( L"ImPlatform save test", IDOK );
+	const bool save_shown = ImPlatform_ShowFileDialog( ImPlatform_FileDialog_SaveFile, "ImPlatform save test", text, 1, expected, store, &saved );
+	saver.join();
+	Result opened;
+	std::thread opener = press( L"ImPlatform open test", IDCANCEL );
+	const bool open_shown = ImPlatform_ShowFileDialog( ImPlatform_FileDialog_OpenFile, "ImPlatform open test", text, 1, folder, store, &opened );
+	opener.join();
+
+	// The temporary folder may be named by its short name: the file name is compared
+	const char* name = strrchr( saved.path, '\\' );
+	const bool ok = save_shown && saved.count == 1 && name && _stricmp( name, "\\implatform_dialog_test.txt" ) == 0 && open_shown && opened.count == 0;
+	printf( "save: %d %d \"%s\", open canceled: %d %d\n%s\n", (int)save_shown, saved.count, saved.path, (int)open_shown, opened.count, ok ? "PASS" : "FAIL" );
+	return ok ? 0 : 1;
+#elif defined( __linux__ )
+	// The desktop portal answers later: the frames run until it did. No portal: unsupported
+	static int count = -1;
+	static char path[ 1024 ];
+	const auto store = []( void*, const char* const* paths, int n )
+	{
+		count = n;
+		snprintf( path, sizeof( path ), "%s", n > 0 ? paths[ 0 ] : "" );
+	};
+	const ImPlatform_FileFilter filters[] = { { "Text", "txt;md" }, { "All files", "*" } };
+	if ( !ImPlatform_ShowFileDialog( ImPlatform_FileDialog_OpenFiles, "ImPlatform open test", filters, 2, "/tmp", store, NULL ) )
+	{
+		printf( "SKIP: no desktop portal\n" );
+		return 2;
+	}
+	for ( int i = 0; i < 6000 && count < 0; ++i )	// A minute, for a person to answer
+	{
+		ImPlatform_PlatformEvents();
+		std::this_thread::sleep_for( std::chrono::milliseconds( 10 ) );
+	}
+	printf( "answer: %d \"%s\"\n%s\n", count, path, count >= 0 ? "PASS" : "FAIL" );
+	return count >= 0 ? 0 : 1;
+#else
+	printf( "SKIP: the system's file dialog cannot be driven from the process here\n" );
+	return 2;
+#endif
 }
 #endif
 
@@ -2606,6 +2717,10 @@ int main( int argc, char** argv )
 	if ( argc > 1 && strcmp( argv[ 1 ], "--window-test" ) == 0 )
 		return ImPlatformDemo_WindowTest();
 #ifndef __EMSCRIPTEN__
+#if IMPLATFORM_APP_SUPPORT_FILE_DIALOG
+	if ( argc > 1 && strcmp( argv[ 1 ], "--file-dialog-test" ) == 0 )
+		return ImPlatformDemo_FileDialogTest();
+#endif
 #if IMPLATFORM_APP_SUPPORT_CURSOR
 	if ( argc > 1 && strcmp( argv[ 1 ], "--cursor-test" ) == 0 )
 		return ImPlatformDemo_CursorTest();

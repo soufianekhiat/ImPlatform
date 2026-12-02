@@ -1346,8 +1346,15 @@ static bool ImPlatform_Native_WriteClipboardImage(const unsigned char* rgba, int
 #endif // IMPLATFORM_NATIVE_LINUX
 
 // What the system libraries need between two frames (ImPlatform_PlatformEvents).
+#if IMPLATFORM_NATIVE_LINUX && IMPLATFORM_APP_SUPPORT_FILE_DIALOG
+static void ImPlatform_Portal_Pump();
+#endif
+
 void ImPlatform_Native_Pump(void)
 {
+#if IMPLATFORM_NATIVE_LINUX && IMPLATFORM_APP_SUPPORT_FILE_DIALOG
+    ImPlatform_Portal_Pump();
+#endif
 #if defined(_WIN32)
 #if IMPLATFORM_NATIVE_WINDOW
 #if IM_CURRENT_PLATFORM != IM_PLATFORM_WIN32
@@ -1620,3 +1627,611 @@ IMPLATFORM_API bool ImPlatform_DragOut(const char* const* file_paths, int file_c
     return false;
 #endif
 }
+
+// ============================================================================
+// File dialogs
+// ============================================================================
+
+#if IMPLATFORM_APP_SUPPORT_FILE_DIALOG
+// The chosen paths, kept until the callback returns.
+struct ImPlatform_DialogPaths
+{
+    ImVector<char> text;        // One after the other, each NUL-terminated
+    ImVector<int>  starts;
+
+    void Add(const char* path, int length)
+    {
+        starts.push_back(text.Size);
+        for (int i = 0; i < length; ++i)
+            text.push_back(path[i]);
+        text.push_back(0);
+    }
+    void Deliver(ImPlatform_FileDialogCallback callback, void* user_data) const
+    {
+        ImVector<const char*> paths;
+        for (int start : starts)
+            paths.push_back(text.Data + start);
+        if (callback)
+            callback(user_data, paths.Data, paths.Size);
+    }
+};
+
+// The extensions of a filter one by one: "png;jpg" gives "png" then "jpg". Returns the length of the next, 0 at the end.
+static int ImPlatform_NextExtension(const char** at)
+{
+    while (**at == ';' || **at == ' ' || **at == '.')
+        (*at)++;
+    int length = 0;
+    while ((*at)[length] && (*at)[length] != ';')
+        length++;
+    return length;
+}
+#endif
+
+#if IMPLATFORM_APP_SUPPORT_FILE_DIALOG && defined(_WIN32)
+#include <shobjidl.h>   // IFileDialog
+
+static void ImPlatform_Win32_AppendWide(ImVector<wchar_t>* out, const char* utf8)
+{
+    const int length = ::MultiByteToWideChar(CP_UTF8, 0, utf8, -1, NULL, 0);
+    const int at = out->Size;
+    out->resize(at + (length > 0 ? length : 1));
+    out->Data[at] = 0;
+    if (length > 0)
+        ::MultiByteToWideChar(CP_UTF8, 0, utf8, -1, out->Data + at, length);
+}
+
+static void ImPlatform_Win32_AddItem(IShellItem* item, ImPlatform_DialogPaths* paths)
+{
+    PWSTR wide = NULL;
+    if (!item || FAILED(item->GetDisplayName(SIGDN_FILESYSPATH, &wide)))
+        return;
+    const int length = ::WideCharToMultiByte(CP_UTF8, 0, wide, -1, NULL, 0, NULL, NULL);
+    if (length > 1)
+    {
+        ImVector<char> utf8;
+        utf8.resize(length);
+        ::WideCharToMultiByte(CP_UTF8, 0, wide, -1, utf8.Data, length, NULL, NULL);
+        paths->Add(utf8.Data, length - 1);
+    }
+    ::CoTaskMemFree(wide);
+}
+
+IMPLATFORM_API bool ImPlatform_ShowFileDialog(ImPlatform_FileDialogType type, const char* title, const ImPlatform_FileFilter* filters,
+                                              int filter_count, const char* default_path, ImPlatform_FileDialogCallback callback, void* user_data)
+{
+    const HRESULT com = ::CoInitializeEx(NULL, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+    const bool save = type == ImPlatform_FileDialog_SaveFile;
+    IFileDialog* dialog = NULL;
+    if (FAILED(::CoCreateInstance(save ? __uuidof(FileSaveDialog) : __uuidof(FileOpenDialog), NULL, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&dialog))))
+    {
+        if (SUCCEEDED(com))
+            ::CoUninitialize();
+        return false;
+    }
+    FILEOPENDIALOGOPTIONS options = 0;
+    dialog->GetOptions(&options);
+    options |= FOS_FORCEFILESYSTEM | FOS_NOCHANGEDIR;
+    if (type == ImPlatform_FileDialog_OpenFiles)
+        options |= FOS_ALLOWMULTISELECT;
+    if (type == ImPlatform_FileDialog_OpenFolder)
+        options |= FOS_PICKFOLDERS;
+    if (save)
+        options |= FOS_OVERWRITEPROMPT;
+    dialog->SetOptions(options);
+
+    ImVector<wchar_t> text;     // Every string the dialog is given, pointed to once all are in
+    if (title)
+    {
+        ImPlatform_Win32_AppendWide(&text, title);
+        dialog->SetTitle(text.Data);
+    }
+
+    // Filters: "*.png;*.jpg" from "png;jpg"; the first extension is the one a saved name without one gets
+    ImVector<int> at;
+    for (int i = 0; type != ImPlatform_FileDialog_OpenFolder && filters && i < filter_count; ++i)
+    {
+        ImGuiTextBuffer spec;
+        const char* ext = filters[i].extensions ? filters[i].extensions : "*";
+        for (int length; (length = ImPlatform_NextExtension(&ext)) > 0; ext += length)
+            spec.appendf(spec.empty() ? "*.%.*s" : ";*.%.*s", length, ext);
+        at.push_back(text.Size);
+        ImPlatform_Win32_AppendWide(&text, filters[i].name ? filters[i].name : "");
+        at.push_back(text.Size);
+        ImPlatform_Win32_AppendWide(&text, spec.empty() ? "*.*" : spec.c_str());
+    }
+    ImVector<COMDLG_FILTERSPEC> specs;
+    for (int i = 0; i + 1 < at.Size; i += 2)
+    {
+        COMDLG_FILTERSPEC spec = { text.Data + at[i], text.Data + at[i + 1] };
+        specs.push_back(spec);
+    }
+    if (specs.Size > 0)
+    {
+        dialog->SetFileTypes((UINT)specs.Size, specs.Data);
+        if (save && wcscmp(specs[0].pszSpec, L"*.*") != 0)
+        {
+            ImVector<wchar_t> ext;
+            const wchar_t* first = specs[0].pszSpec + 2;   // Past "*."
+            for (; *first && *first != L';'; ++first)
+                ext.push_back(*first);
+            ext.push_back(0);
+            dialog->SetDefaultExtension(ext.Data);
+        }
+    }
+
+    // The folder to start in; for Save, the name after the last separator
+    if (default_path && *default_path)
+    {
+        ImVector<wchar_t> path;
+        ImPlatform_Win32_AppendWide(&path, default_path);
+        for (wchar_t& c : path)
+            c = c == L'/' ? L'\\' : c;
+        wchar_t* name = save ? wcsrchr(path.Data, L'\\') : NULL;
+        if (save)
+        {
+            if (name)
+                *name++ = 0;
+            dialog->SetFileName(name ? name : path.Data);
+        }
+        IShellItem* folder = NULL;
+        if ((!save || name) && SUCCEEDED(::SHCreateItemFromParsingName(path.Data, NULL, IID_PPV_ARGS(&folder))))
+        {
+            dialog->SetFolder(folder);
+            folder->Release();
+        }
+    }
+
+    const HRESULT shown = dialog->Show((HWND)ImPlatform_Native_MainWindow());
+    ImPlatform_DialogPaths paths;
+    if (SUCCEEDED(shown) && type == ImPlatform_FileDialog_OpenFiles)
+    {
+        IFileOpenDialog* open = NULL;
+        IShellItemArray* items = NULL;
+        DWORD count = 0;
+        if (SUCCEEDED(dialog->QueryInterface(IID_PPV_ARGS(&open))) && SUCCEEDED(open->GetResults(&items)) && SUCCEEDED(items->GetCount(&count)))
+            for (DWORD i = 0; i < count; ++i)
+            {
+                IShellItem* item = NULL;
+                if (SUCCEEDED(items->GetItemAt(i, &item)))
+                {
+                    ImPlatform_Win32_AddItem(item, &paths);
+                    item->Release();
+                }
+            }
+        if (items)
+            items->Release();
+        if (open)
+            open->Release();
+    }
+    else if (SUCCEEDED(shown))
+    {
+        IShellItem* item = NULL;
+        if (SUCCEEDED(dialog->GetResult(&item)))
+        {
+            ImPlatform_Win32_AddItem(item, &paths);
+            item->Release();
+        }
+    }
+    dialog->Release();
+    if (SUCCEEDED(com))
+        ::CoUninitialize();
+    if (FAILED(shown) && shown != HRESULT_FROM_WIN32(ERROR_CANCELLED))
+        return false;
+    paths.Deliver(callback, user_data);
+    return true;
+}
+
+#elif IMPLATFORM_APP_SUPPORT_FILE_DIALOG && IMPLATFORM_NATIVE_MACOS
+extern "C" void* objc_autoreleasePoolPush(void);
+extern "C" void objc_autoreleasePoolPop(void* pool);
+// Casts between CoreFoundation and Objective-C objects: the Metal configurations compile this file as Objective-C++
+// with ARC, which wants them marked
+#if defined(__OBJC__) && __has_feature(objc_arc)
+    #define IMPLATFORM_BRIDGE __bridge
+#else
+    #define IMPLATFORM_BRIDGE
+#endif
+
+static id ImPlatform_Mac_String(const char* utf8, int length)
+{
+    return (IMPLATFORM_BRIDGE id)CFAutorelease(CFStringCreateWithBytes(NULL, (const UInt8*)utf8, length, kCFStringEncodingUTF8, false));
+}
+
+static void ImPlatform_Mac_AddUrl(id url, ImPlatform_DialogPaths* paths)
+{
+    char path[4096];
+    if (url && CFURLGetFileSystemRepresentation((IMPLATFORM_BRIDGE CFURLRef)url, true, (UInt8*)path, sizeof(path)))
+        paths->Add(path, (int)strlen(path));
+}
+
+IMPLATFORM_API bool ImPlatform_ShowFileDialog(ImPlatform_FileDialogType type, const char* title, const ImPlatform_FileFilter* filters,
+                                              int filter_count, const char* default_path, ImPlatform_FileDialogCallback callback, void* user_data)
+{
+    typedef void (*SetBool)(id, SEL, BOOL);
+    typedef void (*SetObject)(id, SEL, id);
+    typedef id (*GetObject)(id, SEL);
+    void* pool = objc_autoreleasePoolPush();
+    const bool save = type == ImPlatform_FileDialog_SaveFile;
+    id panel = ((id (*)(Class, SEL))objc_msgSend)(objc_getClass(save ? "NSSavePanel" : "NSOpenPanel"), sel_registerName(save ? "savePanel" : "openPanel"));
+    if (!panel)
+    {
+        objc_autoreleasePoolPop(pool);
+        return false;
+    }
+    if (!save)
+    {
+        const bool folder = type == ImPlatform_FileDialog_OpenFolder;
+        ((SetBool)objc_msgSend)(panel, sel_registerName("setCanChooseFiles:"), folder ? NO : YES);
+        ((SetBool)objc_msgSend)(panel, sel_registerName("setCanChooseDirectories:"), folder ? YES : NO);
+        ((SetBool)objc_msgSend)(panel, sel_registerName("setAllowsMultipleSelection:"), type == ImPlatform_FileDialog_OpenFiles ? YES : NO);
+    }
+    if (title)
+    {
+        // Recent macOS shows the message, not the title
+        ((SetObject)objc_msgSend)(panel, sel_registerName("setTitle:"), ImPlatform_Mac_String(title, (int)strlen(title)));
+        ((SetObject)objc_msgSend)(panel, sel_registerName("setMessage:"), ImPlatform_Mac_String(title, (int)strlen(title)));
+    }
+
+    // The extensions of every filter together (the panel has no type list); none when one of them takes any file
+    CFMutableArrayRef types = CFArrayCreateMutable(NULL, 0, &kCFTypeArrayCallBacks);
+    bool any = type == ImPlatform_FileDialog_OpenFolder;
+    for (int i = 0; filters && i < filter_count && !any; ++i)
+    {
+        const char* ext = filters[i].extensions ? filters[i].extensions : "*";
+        for (int length; (length = ImPlatform_NextExtension(&ext)) > 0; ext += length)
+            if (length == 1 && ext[0] == '*')
+                any = true;
+            else
+                CFArrayAppendValue(types, (IMPLATFORM_BRIDGE const void*)ImPlatform_Mac_String(ext, length));
+    }
+    if (!any && CFArrayGetCount(types) > 0)
+        ((SetObject)objc_msgSend)(panel, sel_registerName("setAllowedFileTypes:"), (IMPLATFORM_BRIDGE id)types);
+    CFRelease(types);
+
+    if (default_path && *default_path)
+    {
+        const char* slash = save ? strrchr(default_path, '/') : NULL;
+        const char* name = save ? (slash ? slash + 1 : default_path) : NULL;
+        if (name && *name)
+            ((SetObject)objc_msgSend)(panel, sel_registerName("setNameFieldStringValue:"), ImPlatform_Mac_String(name, (int)strlen(name)));
+        const int folder_length = save ? (slash ? (int)(slash - default_path) : 0) : (int)strlen(default_path);
+        if (folder_length > 0)
+        {
+            CFURLRef url = CFURLCreateFromFileSystemRepresentation(NULL, (const UInt8*)default_path, folder_length, true);
+            if (url)
+            {
+                ((SetObject)objc_msgSend)(panel, sel_registerName("setDirectoryURL:"), (IMPLATFORM_BRIDGE id)url);
+                CFRelease(url);
+            }
+        }
+    }
+
+    const long response = ((long (*)(id, SEL))objc_msgSend)(panel, sel_registerName("runModal"));
+    ImPlatform_DialogPaths paths;
+    if (response == 1)      // NSModalResponseOK
+    {
+        if (save)
+            ImPlatform_Mac_AddUrl(((GetObject)objc_msgSend)(panel, sel_registerName("URL")), &paths);
+        else
+        {
+            CFArrayRef urls = (IMPLATFORM_BRIDGE CFArrayRef)((GetObject)objc_msgSend)(panel, sel_registerName("URLs"));
+            for (CFIndex i = 0; urls && i < CFArrayGetCount(urls); ++i)
+                ImPlatform_Mac_AddUrl((IMPLATFORM_BRIDGE id)CFArrayGetValueAtIndex(urls, i), &paths);
+        }
+    }
+    paths.Deliver(callback, user_data);
+    objc_autoreleasePoolPop(pool);
+    return true;
+}
+
+#elif IMPLATFORM_APP_SUPPORT_FILE_DIALOG && IMPLATFORM_NATIVE_LINUX
+// The desktop portal's FileChooser over D-Bus. The call gives a request object at once; its Response signal carries
+// the chosen URIs when the dialog closes, read by ImPlatform_Native_Pump.
+// shortcut: the signal does not end an idle wait (ImPlatform_SetIdleTimeout): the answer can wait for the next event
+// or the end of the wait; give the portal's socket to the wait if that matters.
+typedef struct { void* opaque[16]; } ImPlatform_DBusIter;     // A DBusMessageIter is smaller
+
+static struct
+{
+    void*       (*bus_get)(int, void*);
+    void        (*set_exit_on_disconnect)(void*, unsigned);
+    const char* (*get_unique_name)(void*);
+    void*       (*new_method_call)(const char*, const char*, const char*, const char*);
+    void        (*iter_init_append)(void*, ImPlatform_DBusIter*);
+    unsigned    (*append_basic)(ImPlatform_DBusIter*, int, const void*);
+    unsigned    (*open_container)(ImPlatform_DBusIter*, int, const char*, ImPlatform_DBusIter*);
+    unsigned    (*close_container)(ImPlatform_DBusIter*, ImPlatform_DBusIter*);
+    void*       (*send_with_reply_and_block)(void*, void*, int, void*);
+    void        (*unref)(void*);
+    void        (*add_match)(void*, const char*, void*);
+    void        (*remove_match)(void*, const char*, void*);
+    unsigned    (*read_write)(void*, int);
+    void*       (*pop_message)(void*);
+    unsigned    (*is_signal)(void*, const char*, const char*);
+    const char* (*get_path)(void*);
+    unsigned    (*iter_init)(void*, ImPlatform_DBusIter*);
+    int         (*get_arg_type)(ImPlatform_DBusIter*);
+    void        (*recurse)(ImPlatform_DBusIter*, ImPlatform_DBusIter*);
+    void        (*get_basic)(ImPlatform_DBusIter*, void*);
+    unsigned    (*next)(ImPlatform_DBusIter*);
+    void*       bus;
+    // The open dialog
+    bool        open;
+    ImVector<char> rule;        // Its match rule, removed once it answered
+    ImVector<char> request;     // Its request object
+    ImPlatform_FileDialogCallback callback;
+    void*       user_data;
+} g_Portal;
+
+static bool ImPlatform_Portal_Load()
+{
+    static int loaded = -1;
+    if (loaded >= 0)
+        return loaded == 1;
+    loaded = 0;
+    void* lib = dlopen("libdbus-1.so.3", RTLD_LAZY);
+    if (!lib)
+        return false;
+    bool ok = true;
+#define IMPLATFORM_DBUS(name, symbol) { void* f = dlsym(lib, symbol); memcpy(&g_Portal.name, &f, sizeof(f)); ok = f && ok; }
+    IMPLATFORM_DBUS(bus_get, "dbus_bus_get"); IMPLATFORM_DBUS(set_exit_on_disconnect, "dbus_connection_set_exit_on_disconnect");
+    IMPLATFORM_DBUS(get_unique_name, "dbus_bus_get_unique_name"); IMPLATFORM_DBUS(new_method_call, "dbus_message_new_method_call");
+    IMPLATFORM_DBUS(iter_init_append, "dbus_message_iter_init_append"); IMPLATFORM_DBUS(append_basic, "dbus_message_iter_append_basic");
+    IMPLATFORM_DBUS(open_container, "dbus_message_iter_open_container"); IMPLATFORM_DBUS(close_container, "dbus_message_iter_close_container");
+    IMPLATFORM_DBUS(send_with_reply_and_block, "dbus_connection_send_with_reply_and_block"); IMPLATFORM_DBUS(unref, "dbus_message_unref");
+    IMPLATFORM_DBUS(add_match, "dbus_bus_add_match"); IMPLATFORM_DBUS(remove_match, "dbus_bus_remove_match");
+    IMPLATFORM_DBUS(read_write, "dbus_connection_read_write"); IMPLATFORM_DBUS(pop_message, "dbus_connection_pop_message");
+    IMPLATFORM_DBUS(is_signal, "dbus_message_is_signal"); IMPLATFORM_DBUS(get_path, "dbus_message_get_path");
+    IMPLATFORM_DBUS(iter_init, "dbus_message_iter_init"); IMPLATFORM_DBUS(get_arg_type, "dbus_message_iter_get_arg_type");
+    IMPLATFORM_DBUS(recurse, "dbus_message_iter_recurse"); IMPLATFORM_DBUS(get_basic, "dbus_message_iter_get_basic");
+    IMPLATFORM_DBUS(next, "dbus_message_iter_next");
+#undef IMPLATFORM_DBUS
+    if (ok && (g_Portal.bus = g_Portal.bus_get(0, NULL)) != NULL)     // 0: the session bus, shared with libdbus' other users
+        g_Portal.set_exit_on_disconnect(g_Portal.bus, 0);           // libdbus would end the process when the bus goes away
+    loaded = ok && g_Portal.bus ? 1 : 0;
+    return loaded == 1;
+}
+
+// An a{sv} entry: the key and a value of one basic type
+static void ImPlatform_Portal_Entry(ImPlatform_DBusIter* dict, const char* key, int type, const void* value)
+{
+    const char signature[2] = { (char)type, 0 };
+    ImPlatform_DBusIter entry, variant;
+    g_Portal.open_container(dict, 'e', NULL, &entry);
+    g_Portal.append_basic(&entry, 's', &key);
+    g_Portal.open_container(&entry, 'v', signature, &variant);
+    g_Portal.append_basic(&variant, type, value);
+    g_Portal.close_container(&entry, &variant);
+    g_Portal.close_container(dict, &entry);
+}
+
+// An a{sv} entry of bytes (a path given to the portal), the terminating NUL included
+static void ImPlatform_Portal_Bytes(ImPlatform_DBusIter* dict, const char* key, const char* bytes, int length)
+{
+    ImPlatform_DBusIter entry, variant, array;
+    g_Portal.open_container(dict, 'e', NULL, &entry);
+    g_Portal.append_basic(&entry, 's', &key);
+    g_Portal.open_container(&entry, 'v', "ay", &variant);
+    g_Portal.open_container(&variant, 'a', "y", &array);
+    for (int i = 0; i <= length; ++i)
+    {
+        const unsigned char byte = i < length ? (unsigned char)bytes[i] : 0;
+        g_Portal.append_basic(&array, 'y', &byte);
+    }
+    g_Portal.close_container(&variant, &array);
+    g_Portal.close_container(&entry, &variant);
+    g_Portal.close_container(dict, &entry);
+}
+
+IMPLATFORM_API bool ImPlatform_ShowFileDialog(ImPlatform_FileDialogType type, const char* title, const ImPlatform_FileFilter* filters,
+                                              int filter_count, const char* default_path, ImPlatform_FileDialogCallback callback, void* user_data)
+{
+    if (g_Portal.open || !ImPlatform_Portal_Load())
+        return false;
+    const bool save = type == ImPlatform_FileDialog_SaveFile;
+
+    // The request object's path is known before the call (from the handle token): its signal cannot be missed
+    static int dialogs = 0;
+    char token[32];
+    snprintf(token, sizeof(token), "implatform%d", ++dialogs);
+    const char* unique = g_Portal.get_unique_name(g_Portal.bus);
+    ImGuiTextBuffer request;
+    request.append("/org/freedesktop/portal/desktop/request/");
+    for (const char* c = unique && *unique == ':' ? unique + 1 : (unique ? unique : ""); *c; ++c)
+        request.appendf("%c", *c == '.' ? '_' : *c);
+    request.appendf("/%s", token);
+    ImGuiTextBuffer rule;
+    rule.appendf("type='signal',interface='org.freedesktop.portal.Request',member='Response',path='%s'", request.c_str());
+    g_Portal.add_match(g_Portal.bus, rule.c_str(), NULL);
+
+    void* call = g_Portal.new_method_call("org.freedesktop.portal.Desktop", "/org/freedesktop/portal/desktop",
+                                          "org.freedesktop.portal.FileChooser", save ? "SaveFile" : "OpenFile");
+    if (!call)
+    {
+        g_Portal.remove_match(g_Portal.bus, rule.c_str(), NULL);
+        return false;
+    }
+    char parent[32] = "";
+#if IMPLATFORM_NATIVE_X11
+    if (const unsigned long window = ImPlatform_App_GetX11Window())
+        snprintf(parent, sizeof(parent), "x11:%lx", window);
+#endif
+    const char* parent_text = parent;
+    const char* title_text = title ? title : "";
+    ImPlatform_DBusIter args, dict;
+    g_Portal.iter_init_append(call, &args);
+    g_Portal.append_basic(&args, 's', &parent_text);
+    g_Portal.append_basic(&args, 's', &title_text);
+    g_Portal.open_container(&args, 'a', "{sv}", &dict);
+    const char* token_text = token;
+    const int yes = 1;
+    ImPlatform_Portal_Entry(&dict, "handle_token", 's', &token_text);
+    ImPlatform_Portal_Entry(&dict, "modal", 'b', &yes);
+    if (type == ImPlatform_FileDialog_OpenFiles)
+        ImPlatform_Portal_Entry(&dict, "multiple", 'b', &yes);
+    if (type == ImPlatform_FileDialog_OpenFolder)
+        ImPlatform_Portal_Entry(&dict, "directory", 'b', &yes);
+    if (filters && filter_count > 0 && type != ImPlatform_FileDialog_OpenFolder)
+    {
+        // a(sa(us)): per filter its name and its globs (0: a glob)
+        const char* key = "filters";
+        ImPlatform_DBusIter entry, variant, list;
+        g_Portal.open_container(&dict, 'e', NULL, &entry);
+        g_Portal.append_basic(&entry, 's', &key);
+        g_Portal.open_container(&entry, 'v', "a(sa(us))", &variant);
+        g_Portal.open_container(&variant, 'a', "(sa(us))", &list);
+        for (int i = 0; i < filter_count; ++i)
+        {
+            ImPlatform_DBusIter filter, globs;
+            const char* name = filters[i].name ? filters[i].name : "";
+            g_Portal.open_container(&list, 'r', NULL, &filter);
+            g_Portal.append_basic(&filter, 's', &name);
+            g_Portal.open_container(&filter, 'a', "(us)", &globs);
+            const char* ext = filters[i].extensions ? filters[i].extensions : "*";
+            for (int length; (length = ImPlatform_NextExtension(&ext)) > 0; ext += length)
+            {
+                char glob[64];
+                snprintf(glob, sizeof(glob), length == 1 && ext[0] == '*' ? "%.*s" : "*.%.*s", length, ext);
+                const char* glob_text = glob;
+                const unsigned kind = 0;
+                ImPlatform_DBusIter pair;
+                g_Portal.open_container(&globs, 'r', NULL, &pair);
+                g_Portal.append_basic(&pair, 'u', &kind);
+                g_Portal.append_basic(&pair, 's', &glob_text);
+                g_Portal.close_container(&globs, &pair);
+            }
+            g_Portal.close_container(&filter, &globs);
+            g_Portal.close_container(&list, &filter);
+        }
+        g_Portal.close_container(&variant, &list);
+        g_Portal.close_container(&entry, &variant);
+        g_Portal.close_container(&dict, &entry);
+    }
+    if (default_path && *default_path)
+    {
+        const char* slash = save ? strrchr(default_path, '/') : NULL;
+        const char* name = save ? (slash ? slash + 1 : default_path) : NULL;
+        if (name && *name)
+            ImPlatform_Portal_Entry(&dict, "current_name", 's', &name);
+        const int folder_length = save ? (slash ? (int)(slash - default_path) : 0) : (int)strlen(default_path);
+        if (folder_length > 0)
+            ImPlatform_Portal_Bytes(&dict, "current_folder", default_path, folder_length);
+    }
+    g_Portal.close_container(&args, &dict);
+
+    void* reply = g_Portal.send_with_reply_and_block(g_Portal.bus, call, 2000, NULL);   // Milliseconds; no portal: no reply
+    g_Portal.unref(call);
+    if (!reply)
+    {
+        g_Portal.remove_match(g_Portal.bus, rule.c_str(), NULL);
+        return false;
+    }
+    // An older portal names its request object itself
+    ImPlatform_DBusIter result;
+    const char* handle = NULL;
+    if (g_Portal.iter_init(reply, &result) && g_Portal.get_arg_type(&result) == 'o')
+        g_Portal.get_basic(&result, &handle);
+    if (handle && strcmp(handle, request.c_str()) != 0)
+    {
+        g_Portal.remove_match(g_Portal.bus, rule.c_str(), NULL);
+        request.clear();
+        request.append(handle);
+        rule.clear();
+        rule.appendf("type='signal',interface='org.freedesktop.portal.Request',member='Response',path='%s'", request.c_str());
+        g_Portal.add_match(g_Portal.bus, rule.c_str(), NULL);
+    }
+    g_Portal.unref(reply);
+    g_Portal.rule.resize(0);
+    g_Portal.rule.reserve(rule.size() + 1);
+    for (const char* c = rule.c_str(); ; ++c) { g_Portal.rule.push_back(*c); if (!*c) break; }
+    g_Portal.request.resize(0);
+    for (const char* c = request.c_str(); ; ++c) { g_Portal.request.push_back(*c); if (!*c) break; }
+    g_Portal.callback = callback;
+    g_Portal.user_data = user_data;
+    g_Portal.open = true;
+    return true;
+}
+
+// A file:// URI's path, its %XX escapes decoded
+static void ImPlatform_Portal_AddUri(const char* uri, ImPlatform_DialogPaths* paths)
+{
+    if (strncmp(uri, "file://", 7) != 0)
+        return;
+    uri += 7;
+    while (*uri && *uri != '/')     // A host name
+        uri++;
+    ImVector<char> path;
+    for (; *uri; ++uri)
+    {
+        int code = 0;
+        if (uri[0] == '%' && uri[1] && uri[2] && sscanf(uri + 1, "%2x", &code) == 1)
+        {
+            path.push_back((char)code);
+            uri += 2;
+        }
+        else
+            path.push_back(*uri);
+    }
+    paths->Add(path.Data, path.Size);
+}
+
+// The open dialog's Response: (u response, a{sv} results), the URIs in results["uris"]; response 0 is a choice
+static void ImPlatform_Portal_Pump()
+{
+    if (!g_Portal.open)
+        return;
+    g_Portal.read_write(g_Portal.bus, 0);
+    while (void* message = g_Portal.pop_message(g_Portal.bus))
+    {
+        if (!g_Portal.is_signal(message, "org.freedesktop.portal.Request", "Response") || !g_Portal.get_path(message) ||
+            strcmp(g_Portal.get_path(message), g_Portal.request.Data) != 0)
+        {
+            g_Portal.unref(message);
+            continue;
+        }
+        ImPlatform_DialogPaths paths;
+        ImPlatform_DBusIter args;
+        unsigned response = 2;
+        if (g_Portal.iter_init(message, &args) && g_Portal.get_arg_type(&args) == 'u')
+        {
+            g_Portal.get_basic(&args, &response);
+            if (response == 0 && g_Portal.next(&args) && g_Portal.get_arg_type(&args) == 'a')
+            {
+                ImPlatform_DBusIter dict;
+                for (g_Portal.recurse(&args, &dict); g_Portal.get_arg_type(&dict) == 'e'; g_Portal.next(&dict))
+                {
+                    ImPlatform_DBusIter entry, variant, uris;
+                    const char* key = NULL;
+                    g_Portal.recurse(&dict, &entry);
+                    g_Portal.get_basic(&entry, &key);
+                    if (!key || strcmp(key, "uris") != 0 || !g_Portal.next(&entry) || g_Portal.get_arg_type(&entry) != 'v')
+                        continue;
+                    g_Portal.recurse(&entry, &variant);
+                    if (g_Portal.get_arg_type(&variant) != 'a')
+                        continue;
+                    for (g_Portal.recurse(&variant, &uris); g_Portal.get_arg_type(&uris) == 's'; g_Portal.next(&uris))
+                    {
+                        const char* uri = NULL;
+                        g_Portal.get_basic(&uris, &uri);
+                        if (uri)
+                            ImPlatform_Portal_AddUri(uri, &paths);
+                    }
+                }
+            }
+        }
+        g_Portal.unref(message);
+        g_Portal.remove_match(g_Portal.bus, g_Portal.rule.Data, NULL);
+        g_Portal.open = false;      // Before the callback, which may open another dialog
+        paths.Deliver(g_Portal.callback, g_Portal.user_data);
+        return;
+    }
+}
+
+#elif IMPLATFORM_APP_SUPPORT_FILE_DIALOG
+IMPLATFORM_API bool ImPlatform_ShowFileDialog(ImPlatform_FileDialogType, const char*, const ImPlatform_FileFilter*, int, const char*,
+                                              ImPlatform_FileDialogCallback, void*)
+{
+    return false;
+}
+#endif

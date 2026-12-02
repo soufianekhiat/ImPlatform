@@ -538,6 +538,25 @@ A hidden cursor is Dear ImGui's own: `ImGui::SetMouseCursor(ImGuiMouseCursor_Non
 relative mode is on, ImPlatform sets `ImGuiConfigFlags_NoMouseCursorChange` (the application's own setting comes back
 after).
 
+#### File Dialogs
+
+```cpp
+// When IMPLATFORM_APP_SUPPORT_FILE_DIALOG is enabled (Win32, GLFW, SDL2, SDL3, Cocoa; not the web build):
+// the system's own dialog (IFileDialog, NSOpenPanel / NSSavePanel, the desktop portal on Linux)
+static void Opened(void* user_data, const char* const* paths, int count)   // count 0: canceled
+{
+    for (int i = 0; i < count; ++i)
+        LoadImage(paths[i]);
+}
+const ImPlatform_FileFilter filters[] = { { "Images", "png;jpg" }, { "All files", "*" } };
+ImPlatform_ShowFileDialog(ImPlatform_FileDialog_OpenFiles, "Open images", filters, 2, NULL, Opened, NULL);
+ImPlatform_ShowFileDialog(ImPlatform_FileDialog_SaveFile, "Save", filters, 1, "C:/exports/picture.png", Saved, NULL);
+```
+
+The callback runs on the main thread: before the call returns on Windows and macOS (modal dialogs), from a later
+`ImPlatform_PlatformEvents()` on Linux, where the portal answers while the application keeps running. Without a portal
+(`xdg-desktop-portal` with a GTK or KDE backend) the call returns false.
+
 #### Window State, System Theme, Clipboard Images
 
 ```cpp

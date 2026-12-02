@@ -5,6 +5,11 @@
 Changes since 2.0.0 (the `v2` branch), in progress on the `v3` branch.
 
 ### Added
+- **File dialogs** (`IMPLATFORM_APP_SUPPORT_FILE_DIALOG`: Win32, GLFW, SDL2, SDL3, Cocoa):
+  `ImPlatform_ShowFileDialog()` opens one or several files, a folder, or saves a file through the system's own dialog
+  (IFileDialog on Windows, NSOpenPanel / NSSavePanel on macOS, the desktop portal's FileChooser over D-Bus on Linux),
+  with filters and a starting folder or name; the paths come to a callback on the main thread. Demo
+  `--file-dialog-test` and the Platform window.
 - **Mouse cursor** (`IMPLATFORM_APP_SUPPORT_CURSOR`: Win32, GLFW, SDL2, SDL3, Cocoa): `ImPlatform_CreateCursor()` from
   RGBA pixels and a hot spot, `ImPlatform_SetCursor()` in place of Dear ImGui's shapes until NULL, and the relative
   mouse mode (`ImPlatform_SetRelativeMouseMode()`: the cursor hidden and held, the motion read with

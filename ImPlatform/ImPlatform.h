@@ -328,6 +328,11 @@
     #define IMPLATFORM_APP_SUPPORT_CURSOR IMPLATFORM_APP_SUPPORT_WINDOW_STATE
 #endif
 
+// The system's file dialogs: the desktop platform backends.
+#ifndef IMPLATFORM_APP_SUPPORT_FILE_DIALOG
+    #define IMPLATFORM_APP_SUPPORT_FILE_DIALOG IMPLATFORM_APP_SUPPORT_WINDOW_STATE
+#endif
+
 // Predefined target combinations
 #define IM_TARGET_WIN32_DX10        ( IM_PLATFORM_WIN32 | IM_GFX_DIRECTX10 )
 #define IM_TARGET_WIN32_DX11        ( IM_PLATFORM_WIN32 | IM_GFX_DIRECTX11 )
@@ -1637,6 +1642,42 @@ IMPLATFORM_API bool ImPlatform_GetRelativeMouseMode(void);
 IMPLATFORM_API void ImPlatform_ConsumeMouseMotion(float* dx, float* dy);
 
 #endif // IMPLATFORM_APP_SUPPORT_CURSOR
+
+// ============================================================================
+// File Dialog API
+// ============================================================================
+
+#if IMPLATFORM_APP_SUPPORT_FILE_DIALOG
+
+typedef enum ImPlatform_FileDialogType
+{
+    ImPlatform_FileDialog_OpenFile = 0,
+    ImPlatform_FileDialog_OpenFiles,        // Several files may be chosen
+    ImPlatform_FileDialog_SaveFile,         // Asks before replacing a file
+    ImPlatform_FileDialog_OpenFolder
+} ImPlatform_FileDialogType;
+
+// A line of the dialog's file type list: its name and its extensions without the dot, separated by ';' ("png;jpg"),
+// "*" for any file.
+typedef struct ImPlatform_FileFilter
+{
+    const char* name;
+    const char* extensions;
+} ImPlatform_FileFilter;
+
+// The chosen paths, UTF-8, valid during the call; count 0 when the dialog was canceled.
+typedef void (*ImPlatform_FileDialogCallback)(void* user_data, const char* const* paths, int count);
+
+// Shows the system's own dialog: IFileDialog on Windows, NSOpenPanel / NSSavePanel on macOS, the desktop portal's
+// file chooser on Linux (GNOME, KDE and the other desktops that run xdg-desktop-portal). title, filters and
+// default_path may be NULL; default_path is the folder to start in (Save: a file path or a name).
+// The callback runs on the main thread: before the call returns on Windows and macOS, whose dialogs are modal; from a
+// later ImPlatform_PlatformEvents on Linux, the application running meanwhile. Returns false, without calling it,
+// when no dialog could be shown (no portal; one already open on Linux).
+IMPLATFORM_API bool ImPlatform_ShowFileDialog(ImPlatform_FileDialogType type, const char* title, const ImPlatform_FileFilter* filters,
+                                              int filter_count, const char* default_path, ImPlatform_FileDialogCallback callback, void* user_data);
+
+#endif // IMPLATFORM_APP_SUPPORT_FILE_DIALOG
 
 // ============================================================================
 // Drag-and-Drop API (drags that come from other applications)
