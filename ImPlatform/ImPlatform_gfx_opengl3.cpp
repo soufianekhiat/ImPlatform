@@ -9,6 +9,17 @@
 #include <stdio.h>   // For fprintf, stderr
 #include <string.h>  // For memset, memcpy
 #include "../imgui/backends/imgui_impl_opengl3.h"
+#ifdef __EMSCRIPTEN__
+#include <emscripten/html5_webgl.h>
+// WebGL 2: GL entry points from the WebGL context (the loader would look for a desktop OpenGL library). Those WebGL
+// does not have are null, and what needs them reports itself unsupported.
+static GL3WglProc ImPlatform_WebGLProc(const char* name)
+{
+    void* proc = emscripten_webgl_get_proc_address(name);
+    return (GL3WglProc)(proc != nullptr ? proc : emscripten_webgl2_get_proc_address(name));
+}
+#define imgl3wGetProcAddress(name) ImPlatform_WebGLProc(name)
+#endif
 
 // Note: OpenGL loader is included in ImPlatform_Internal.h
 
@@ -252,6 +263,35 @@ static PFNIMPGLGETACTIVEATTRIBPROC      glGetActiveUniform_Ptr = NULL;     // Sa
 typedef void (APIENTRYP PFNIMPGLTEXIMAGE3DPROC)(GLenum target, GLint level, GLint internal_format, GLsizei width, GLsizei height, GLsizei depth, GLint border, GLenum format, GLenum type, const void* pixels);
 static PFNIMPGLTEXIMAGE3DPROC glTexImage3D_Ptr = NULL;
 static ImVector<GLuint> g_GL_Textures3D; // names created by ImPlatform_CreateTexture3D: bound to GL_TEXTURE_3D
+
+// The internal format and size of each 2D texture ImPlatform creates, recorded then: OpenGL ES 3.0 (WebGL 2) has no
+// glGetTexLevelParameteriv to ask them. Textures made elsewhere (Dear ImGui's) are asked where the query exists.
+static ImGuiStorage g_GL_TexFormat, g_GL_TexWidth, g_GL_TexHeight;
+static void ImPlatform_GL_RecordTexture(GLuint tex, GLint internal_format, GLint width, GLint height)
+{
+    g_GL_TexFormat.SetInt((ImGuiID)tex, internal_format);
+    g_GL_TexWidth.SetInt((ImGuiID)tex, width);
+    g_GL_TexHeight.SetInt((ImGuiID)tex, height);
+}
+// False when neither the record nor the query knows the texture. Binds it to GL_TEXTURE_2D for the query.
+static bool ImPlatform_GL_TextureInfo(GLuint tex, GLint* internal_format, GLint* width, GLint* height)
+{
+    const GLint recorded = (GLint)g_GL_TexFormat.GetInt((ImGuiID)tex, 0);
+    if (recorded != 0)
+    {
+        if (internal_format) *internal_format = recorded;
+        if (width) *width = (GLint)g_GL_TexWidth.GetInt((ImGuiID)tex, 0);
+        if (height) *height = (GLint)g_GL_TexHeight.GetInt((ImGuiID)tex, 0);
+        return true;
+    }
+    if (!glGetTexLevelParameteriv_Ptr)
+        return false;
+    glBindTexture(GL_TEXTURE_2D, tex);
+    if (internal_format) glGetTexLevelParameteriv_Ptr(GL_TEXTURE_2D, 0, 0x1003 /* GL_TEXTURE_INTERNAL_FORMAT */, internal_format);
+    if (width) glGetTexLevelParameteriv_Ptr(GL_TEXTURE_2D, 0, GL_TEXTURE_WIDTH, width);
+    if (height) glGetTexLevelParameteriv_Ptr(GL_TEXTURE_2D, 0, GL_TEXTURE_HEIGHT, height);
+    return true;
+}
 static PFNGLPROGRAMBINARYPROC     glProgramBinary_Ptr     = NULL;
 static PFNGLGETPROGRAMBINARYPROC  glGetProgramBinary_Ptr  = NULL;
 
@@ -545,6 +585,9 @@ IMPLATFORM_API bool ImPlatform_InitGfx(void)
     // Let the renderer backend select a GLSL version matching the context it gets (same as upstream examples, see #9427).
     const char* glsl_version = nullptr;
 
+#ifdef __EMSCRIPTEN__
+    imgl3wInit2(ImPlatform_WebGLProc);      // The loader's table, which ImPlatform's own GL calls go through.
+#endif
     if (!ImGui_ImplOpenGL3_Init(glsl_version))
         return false;
 
@@ -567,9 +610,11 @@ IMPLATFORM_API bool ImPlatform_InitGfx(void)
     glGetActiveUniform_Ptr     = (PFNIMPGLGETACTIVEATTRIBPROC)imgl3wGetProcAddress("glGetActiveUniform");
     glTexImage3D_Ptr           = (PFNIMPGLTEXIMAGE3DPROC)imgl3wGetProcAddress("glTexImage3D");
 
-    // Program binary cache (GL 4.1+), disabled when unavailable
+    // Program binary cache (GL 4.1+), disabled when unavailable. WebGL has none (Emscripten's entry points are stubs).
+#ifndef __EMSCRIPTEN__
     glProgramBinary_Ptr    = (PFNGLPROGRAMBINARYPROC)imgl3wGetProcAddress("glProgramBinary");
     glGetProgramBinary_Ptr = (PFNGLGETPROGRAMBINARYPROC)imgl3wGetProcAddress("glGetProgramBinary");
+#endif
 
     // Create 6 sampler objects for all filter/wrap combinations (GL 3.3+)
     if (glGenSamplers_Ptr && glSamplerParameteri_Ptr)
@@ -1300,6 +1345,7 @@ IMPLATFORM_API ImTextureID ImPlatform_CreateTexture(const void* pixel_data, cons
 
     // Upload texture data
     glTexImage2D(GL_TEXTURE_2D, 0, internal_format, desc->width, desc->height, 0, format, type, pixel_data);
+    ImPlatform_GL_RecordTexture(texture_id, internal_format, (GLint)desc->width, (GLint)desc->height);
 
     return (ImTextureID)(intptr_t)texture_id;
 }
@@ -1316,8 +1362,8 @@ IMPLATFORM_API bool ImPlatform_UpdateTexture(ImTextureID texture_id, const void*
 
     // Get texture format info
     GLint internal_format = GL_RGBA8; // Default
-    if (glGetTexLevelParameteriv_Ptr)
-        glGetTexLevelParameteriv_Ptr(GL_TEXTURE_2D, 0, GL_TEXTURE_INTERNAL_FORMAT, &internal_format);
+    ImPlatform_GL_TextureInfo(tex, &internal_format, NULL, NULL);
+    glBindTexture(GL_TEXTURE_2D, tex);
 
     // Determine format and type from internal format
     GLenum format = GL_RGBA;
@@ -1367,6 +1413,7 @@ IMPLATFORM_API ImTextureID ImPlatform_CreateRenderTexture(const ImPlatform_Textu
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
     glTexImage2D(GL_TEXTURE_2D, 0, internal_format, desc->width, desc->height, 0, format, type, NULL);
+    ImPlatform_GL_RecordTexture(tex, internal_format, (GLint)desc->width, (GLint)desc->height);
     glBindTexture(GL_TEXTURE_2D, 0);
 
     ImPlatform_RTTracking_GL* entry = new ImPlatform_RTTracking_GL();
@@ -1443,15 +1490,15 @@ static inline int ImPlatform_Min3(int a, int b, int c) { int m = a < b ? a : b; 
 IMPLATFORM_API bool ImPlatform_CopyCurrentTarget(ImTextureID dst, int src_x, int src_y, int w, int h, int dst_x, int dst_y)
 {
     const ImPlatform_FboFns_GL* fbo = ImPlatform_GL_Fbo();
-    if (!dst || !fbo || !glGetTexLevelParameteriv_Ptr)
+    if (!dst || !fbo)
         return false;
     GLuint dstTex = (GLuint)(intptr_t)dst;
     GLint dw = 0, dh = 0, prevTex = 0;
     glGetIntegerv(GL_TEXTURE_BINDING_2D, &prevTex);
-    glBindTexture(GL_TEXTURE_2D, dstTex);
-    glGetTexLevelParameteriv_Ptr(GL_TEXTURE_2D, 0, GL_TEXTURE_WIDTH, &dw);
-    glGetTexLevelParameteriv_Ptr(GL_TEXTURE_2D, 0, GL_TEXTURE_HEIGHT, &dh);
+    const bool known = ImPlatform_GL_TextureInfo(dstTex, NULL, &dw, &dh);
     glBindTexture(GL_TEXTURE_2D, (GLuint)prevTex);
+    if (!known)
+        return false;
     unsigned int tw = 0, th = 0;
     ImPlatform_GetCurrentTargetSize(&tw, &th);
 
@@ -1513,12 +1560,10 @@ IMPLATFORM_API bool ImPlatform_CopyTexture(ImTextureID dst, ImTextureID src)
 
     // Get source texture dimensions
     GLint width = 0, height = 0;
-    if (!glGetTexLevelParameteriv_Ptr)
-        return false;
-    glBindTexture(GL_TEXTURE_2D, srcTex);
-    glGetTexLevelParameteriv_Ptr(GL_TEXTURE_2D, 0, GL_TEXTURE_WIDTH, &width);
-    glGetTexLevelParameteriv_Ptr(GL_TEXTURE_2D, 0, GL_TEXTURE_HEIGHT, &height);
+    const bool known = ImPlatform_GL_TextureInfo(srcTex, NULL, &width, &height);
     glBindTexture(GL_TEXTURE_2D, 0);
+    if (!known)
+        return false;
 
     if (width <= 0 || height <= 0)
         return false;
@@ -1563,6 +1608,7 @@ IMPLATFORM_API void ImPlatform_DestroyTexture(ImTextureID texture_id)
 
     GLuint tex = (GLuint)(intptr_t)texture_id;
     g_GL_Textures3D.find_erase_unsorted(tex);
+    ImPlatform_GL_RecordTexture(tex, 0, 0, 0);     // Forgotten: GL may give the name to another texture.
     glDeleteTextures(1, &tex);
 }
 
@@ -2248,7 +2294,7 @@ IMPLATFORM_API ImPlatform_ShaderProgram ImPlatform_CreateShaderProgram(ImPlatfor
 
     // Hint the driver to produce a retrievable binary if we want to cache it.
     bool cache_enabled = (vs_data->cache_key && fs_data->cache_key);
-    if (cache_enabled)
+    if (cache_enabled && glGetProgramBinary_Ptr)     // Only where binaries exist (not WebGL).
     {
 #ifdef GL_PROGRAM_BINARY_RETRIEVABLE_HINT
         glProgramParameteri(program, GL_PROGRAM_BINARY_RETRIEVABLE_HINT, GL_TRUE);
@@ -2659,10 +2705,7 @@ static GLint ImPlatform_GL_TextureInternalFormat(GLuint tex, GLint* w, GLint* h)
 {
     GLint prev = 0, internal_format = 0;
     glGetIntegerv(GL_TEXTURE_BINDING_2D, &prev);
-    glBindTexture(GL_TEXTURE_2D, tex);
-    glGetTexLevelParameteriv_Ptr(GL_TEXTURE_2D, 0, 0x1003 /* GL_TEXTURE_INTERNAL_FORMAT */, &internal_format);
-    if (w) glGetTexLevelParameteriv_Ptr(GL_TEXTURE_2D, 0, GL_TEXTURE_WIDTH, w);
-    if (h) glGetTexLevelParameteriv_Ptr(GL_TEXTURE_2D, 0, GL_TEXTURE_HEIGHT, h);
+    ImPlatform_GL_TextureInfo(tex, &internal_format, w, h);
     glBindTexture(GL_TEXTURE_2D, (GLuint)prev);
     return internal_format;
 }
@@ -2726,6 +2769,7 @@ IMPLATFORM_API ImTextureID ImPlatform_CreateStorageTexture(const void* pixel_dat
     void* zeros = pixel_data ? NULL : calloc((size_t)desc->width * desc->height, 16); // 16 = largest texel
     glTexImage2D(GL_TEXTURE_2D, 0, internal_format, (GLsizei)desc->width, (GLsizei)desc->height, 0, format, type, pixel_data ? pixel_data : zeros);
     free(zeros);
+    ImPlatform_GL_RecordTexture(tex, internal_format, (GLint)desc->width, (GLint)desc->height);
     glBindTexture(GL_TEXTURE_2D, (GLuint)prev);
     return (ImTextureID)(intptr_t)tex;
 }
@@ -2966,7 +3010,7 @@ IMPLATFORM_API void ImPlatform_PushSamplerEx(ImDrawList* draw, ImPlatform_Textur
             if (g_SamplerDepth < 8)
             {
                 GLint cur = 0;
-                glGetIntegerv(0x8C2D /*GL_SAMPLER_BINDING*/, &cur);
+                glGetIntegerv(0x8919 /*GL_SAMPLER_BINDING*/, &cur);
                 g_SamplerStack[g_SamplerDepth++] = (GLuint)cur;
             }
             int enc = (int)(uintptr_t)cmd->UserCallbackData;

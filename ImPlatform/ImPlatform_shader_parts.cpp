@@ -148,12 +148,18 @@ static void ImPlatform_PartsHLSL(ImGuiTextBuffer& out, const ImPlatform_ShaderPa
     }
 }
 
-// GLSL 330 (OpenGL 3.3+, macOS included): HLSL names mapped by the preprocessor. Entry point main.
+// GLSL 330 (OpenGL 3.3+, macOS included), or GLSL ES 3.00 under Emscripten (WebGL 2): HLSL names mapped by the
+// preprocessor. Entry point main. The varyings are one variable each (GLSL ES 3.00 has no interface blocks), copied
+// into and out of a local struct v, which the bodies read and write.
 static void ImPlatform_PartsGLSL(ImGuiTextBuffer& out, const ImPlatform_ShaderParts* parts, bool vertex,
                                  const ImPlatform_PartsDecl* varyings, int varying_count, const ImPlatform_PartsDecl* inputs, int input_count)
 {
+#ifdef __EMSCRIPTEN__
+    out.append("#version 300 es\nprecision highp float;\nprecision highp int;\nprecision highp sampler2D;\nprecision highp sampler3D;\n");
+#else
+    out.append("#version 330 core\n");
+#endif
     out.append(
-        "#version 330 core\n"
         "#define IMP_GLSL 1\n"
         "#define float2 vec2\n#define float3 vec3\n#define float4 vec4\n"
         "#define int2 ivec2\n#define int3 ivec3\n#define int4 ivec4\n"
@@ -191,40 +197,49 @@ static void ImPlatform_PartsGLSL(ImGuiTextBuffer& out, const ImPlatform_ShaderPa
     for (int slot = 1; slot < 9; slot++)
         if (parts->textures[slot])
             out.appendf("uniform %s %s;\n", ImPlatform_PartsIs3D(parts, slot) ? "sampler3D" : "sampler2D", parts->textures[slot]);
-    out.appendf("%s ImpVaryings {\n    vec4 col;\n    vec2 uv;\n", vertex ? "out" : "in");
+    out.append("struct ImpVaryings {\n    vec4 col;\n    vec2 uv;\n");
     for (int i = 0; i < varying_count; i++)
-        out.appendf("    %s%s;\n", varyings[i].flat ? "flat " : "", varyings[i].decl);
-    out.appendf("} v;\n%s\n", ImPlatform_PartsText(parts->functions));
+        out.appendf("    %s;\n", varyings[i].decl);
+    out.appendf("};\n%s vec4 imp_v_col;\n%s vec2 imp_v_uv;\n", vertex ? "out" : "in", vertex ? "out" : "in");
+    for (int i = 0; i < varying_count; i++)
+        out.appendf("%s%s %s imp_v_%s;\n", varyings[i].flat ? "flat " : "", vertex ? "out" : "in", varyings[i].type,
+                    varyings[i].decl + (strstr(varyings[i].decl, varyings[i].name) - varyings[i].decl));
+    out.appendf("%s\n", ImPlatform_PartsText(parts->functions));
+    // The varyings copied out of the vertex stage, into the pixel stage.
+    ImGuiTextBuffer copy;
+    copy.append(vertex ? "    imp_v_col = v.col;\n    imp_v_uv = v.uv;\n" : "    ImpVaryings v;\n    v.col = imp_v_col;\n    v.uv = imp_v_uv;\n");
+    for (int i = 0; i < varying_count; i++)
+        copy.appendf(vertex ? "    imp_v_%s = v.%s;\n" : "    v.%s = imp_v_%s;\n", varyings[i].name, varyings[i].name);
     if (vertex && input_count)
     {
         // Attribute i of the vertex buffer at location i (ImPlatform_CreateVertexInputLayout).
         for (int i = 0; i < input_count; i++)
             out.appendf("layout(location = %d) in %s imp_in_%s;\n", i, inputs[i].type, inputs[i].name);
-        out.append("void main()\n{\n");
+        out.append("void main()\n{\n    ImpVaryings v;\n");
         for (int i = 0; i < input_count; i++)
             out.appendf("    %s in_%s = imp_in_%s;\n", inputs[i].type, inputs[i].name, inputs[i].name);
         out.append("    v.col = float4(0.0);\n    v.uv = float2(0.0);\n");
         for (int i = 0; i < varying_count; i++)
             out.appendf("    v.%s = %s(0);\n", varyings[i].name, varyings[i].type);
         out.appendf("    float4 position = float4(0.0, 0.0, 0.0, 1.0);\n    {\n%s\n    }\n"
-                    "    gl_Position = position;\n}\n", ImPlatform_PartsText(parts->vs_body));
+                    "    gl_Position = position;\n%s}\n", ImPlatform_PartsText(parts->vs_body), copy.c_str());
     }
     else if (vertex)
     {
         out.append(
             "in vec2 Position;\nin vec2 UV;\nin vec4 Color;\n"
-            "void main()\n{\n    float2 in_pos = float2(Position.x, imp_mirror.x != 0.0 ? imp_mirror.y - Position.y : Position.y);\n    float2 in_uv = UV;\n    float4 in_col = Color;\n"
+            "void main()\n{\n    ImpVaryings v;\n    float2 in_pos = float2(Position.x, imp_mirror.x != 0.0 ? imp_mirror.y - Position.y : Position.y);\n    float2 in_uv = UV;\n    float4 in_col = Color;\n"
             "    v.col = in_col;\n    v.uv = in_uv;\n");
         for (int i = 0; i < varying_count; i++)
             out.appendf("    v.%s = %s(0);\n", varyings[i].name, varyings[i].type);
         out.appendf("    float4 position = mul(ProjMtx, float4(in_pos, 0.0, 1.0));\n    {\n%s\n    }\n"
-                    "    gl_Position = position;\n}\n", ImPlatform_PartsText(parts->vs_body));
+                    "    gl_Position = position;\n%s}\n", ImPlatform_PartsText(parts->vs_body), copy.c_str());
     }
     else
     {
         out.appendf("layout(location = 0) out vec4 imp_out;\n"
-                    "void main()\n{\n    float4 col_out = v.col * texture(%s, v.uv);\n    {\n%s\n    }\n"
-                    "    imp_out = col_out;\n}\n", ImPlatform_PartsTexture0(parts), ImPlatform_PartsText(parts->ps_body));
+                    "void main()\n{\n%s    float4 col_out = v.col * texture(%s, v.uv);\n    {\n%s\n    }\n"
+                    "    imp_out = col_out;\n}\n", copy.c_str(), ImPlatform_PartsTexture0(parts), ImPlatform_PartsText(parts->ps_body));
     }
 }
 

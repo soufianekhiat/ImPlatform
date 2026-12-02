@@ -109,6 +109,12 @@ static inline void ImPlatform_DragRect(int edges, const int start[4], int dx, in
     // Include ImGui's OpenGL loader for modern OpenGL functions
     // This must be included BEFORE any system OpenGL headers to avoid conflicts
     #if !defined(IMGUI_IMPL_OPENGL_LOADER_CUSTOM)
+        // WebGL 2 (Emscripten): Dear ImGui's backend uses the GLES 3 headers there, so its loader's table is ImPlatform's
+        // to define and fill (from WebGL's own entry points, ImPlatform_InitGfx()).
+        #if defined(__EMSCRIPTEN__) && defined(IMPLATFORM_IMPLEMENTATION) && !defined(IMGL3W_IMPL)
+            #define IMGL3W_IMPL
+            #include <stdio.h>      // The loader's implementation reads the version with sscanf().
+        #endif
         #include "../imgui/backends/imgui_impl_opengl3_loader.h"
     #endif
     // Note: Additional GL constants not in the stripped loader are defined in ImPlatform_gfx_opengl3.cpp
