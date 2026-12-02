@@ -7,7 +7,7 @@ Changes since 2.0.0 (the `v2` branch), in progress on the `v3` branch.
 ### Added
 - **HDR output** (DirectX 11): `ImPlatform_SetHdr()` draws the main viewport in a UI plane (Dear ImGui's draws, 8-bit,
   unchanged) and a content plane (`ImPlatform_GetHdrContentTarget()`, RGBA16F linear), composited by a final pass
-  that tonemaps the content (JP2499 by default, or clip), keeps the UI's SDR pixels at paper white and encodes HDR10,
+  that maps the content to the display (display mappers JP2499 by default, BT.2390 EETF, extended Reinhard, clip), keeps the UI's SDR pixels at paper white and encodes HDR10,
   scRGB or SDR. Auto picks HDR10 on an HDR display or one nothing is known of; paper white and peak come from the
   system (200 / 1000 nits otherwise). `ImPlatform_GetHdrOutput()`, `ImPlatform_CopyHdrOutput()`; demo `--hdr-test`
   an HDR section with a ramp in the Platform window, a peak white square in a black window at the bottom right, and

@@ -1326,7 +1326,7 @@ IMPLATFORM_API bool ImPlatform_ReadCapture(ImTextureID capture, unsigned int wid
 #if IMPLATFORM_GFX_SUPPORT_HDR
 // HDR output. The main viewport is drawn in two planes: Dear ImGui's draws go to the UI plane, 8-bit and sRGB encoded
 // as without HDR, and the application draws its HDR content into the content plane (ImPlatform_GetHdrContentTarget).
-// A final pass tonemaps the content to the display, composites the UI over it the way Dear ImGui blends (so the UI is
+// A final pass maps the content to the display (a display mapper), composites the UI over it the way Dear ImGui blends (so the UI is
 // the same pixels as in SDR, its white at paper white) and encodes for the swap chain. Where the content plane is
 // transparent the clear color of ImPlatform_GfxAPIClear shows. Secondary viewports stay SDR: the system shows them at
 // its SDR white level.
@@ -1334,24 +1334,32 @@ typedef enum ImPlatform_HdrOutput
 {
     ImPlatform_HdrOutput_Off = 0,   // No planes: the swap chain gets Dear ImGui's draws, as without this API
     ImPlatform_HdrOutput_Auto,      // HDR10 where the display is in HDR or nothing is known of it, SDR otherwise
-    ImPlatform_HdrOutput_SDR,       // The planes on an 8-bit swap chain: the content tonemapped to SDR white
+    ImPlatform_HdrOutput_SDR,       // The planes on an 8-bit swap chain: the content mapped to SDR white
     ImPlatform_HdrOutput_HDR10,     // 10-bit swap chain, Rec.2020 primaries, PQ (SMPTE ST 2084)
     ImPlatform_HdrOutput_scRGB      // Half float swap chain, Rec.709 primaries, linear, 1.0 = 80 nits
 } ImPlatform_HdrOutput;
 
-typedef enum ImPlatform_Tonemap
+// How the content plane reaches the display's range
+typedef enum ImPlatform_DisplayMapper
 {
-    ImPlatform_Tonemap_JP2499 = 0,  // Juan Pablo Zambrano's JP-2499 picture formation: scene-linear content (0.18 grey)
-                                    // to the display's peak, hue-preserving
-    ImPlatform_Tonemap_Clip         // Display-linear content, 1.0 = paper white, clipped at the peak
-} ImPlatform_Tonemap;
+    ImPlatform_DisplayMapper_JP2499 = 0,    // Juan Pablo Zambrano's JP-2499 picture formation: scene-linear content
+                                            // (0.18 grey) to the display's peak, hue-preserving
+    ImPlatform_DisplayMapper_BT2390,        // ITU-R BT.2390 EETF (as BT.2408 gives it) on the largest channel, in PQ:
+                                            // display-linear content (1.0 = paper white) mastered up to content_peak,
+                                            // unchanged below the knee, rolled off to the display's peak above it
+    ImPlatform_DisplayMapper_Reinhard,      // Extended Reinhard on luminance: display-linear content, content_peak
+                                            // mapped to the display's peak, everything compressed a little
+    ImPlatform_DisplayMapper_Clip           // Display-linear content, 1.0 = paper white, clipped at the peak
+} ImPlatform_DisplayMapper;
 
 typedef struct ImPlatform_HdrDesc
 {
-    ImPlatform_HdrOutput output;
-    ImPlatform_Tonemap   tonemap;
-    float paper_white;  // Nits of the UI's white (and of 1.0 with Clip). 0: the system's SDR white level, else 200
+    ImPlatform_HdrOutput     output;
+    ImPlatform_DisplayMapper display_mapper;
+    float paper_white;  // Nits of the UI's white (and of 1.0 for display-linear content). 0: the system's SDR white
+                        // level, else 200
     float peak;         // Nits the content may reach. 0: the display's peak (ImPlatform_GetDisplayInfo), else 1000
+    float content_peak; // Nits the content was mastered for (BT2390, Reinhard). 0: 10000, all of PQ
 } ImPlatform_HdrDesc;
 
 // Auto, JP2499, paper white and peak from the system

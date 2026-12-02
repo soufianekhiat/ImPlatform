@@ -445,13 +445,15 @@ recreates it and reads a frame back.
 
 With HDR the main viewport is drawn in two planes. Dear ImGui's draws go to the UI plane, 8-bit and sRGB encoded as
 without HDR; the application draws its HDR content (linear Rec.709, premultiplied) into the content plane. A final pass
-tonemaps the content to the display, composites the UI over it the way Dear ImGui blends, so the UI keeps its SDR
+maps the content to the display (a display mapper), composites the UI over it the way Dear ImGui blends, so the UI keeps its SDR
 pixels with its white at paper white, and encodes for the swap chain: HDR10 (PQ, Rec.2020, 10-bit), scRGB (linear,
 half float) or SDR. Where neither plane covers, the clear color shows.
 
 ```cpp
 ImPlatform_HdrDesc hdr = ImPlatform_HdrDesc_Default();  // Auto: HDR10 on an HDR display (or one nothing is known of), SDR otherwise
-hdr.tonemap = ImPlatform_Tonemap_JP2499;                // Scene-linear content (0.18 grey) to the display's peak; Clip: 1.0 = paper white
+hdr.display_mapper = ImPlatform_DisplayMapper_JP2499;   // Scene-linear content (0.18 grey) to the display's peak
+                                                        // BT2390 / Reinhard / Clip: display-linear content, 1.0 = paper white
+hdr.content_peak = 0.0f;                                // What the content was mastered for (BT2390, Reinhard); 0: 10000 nits
 hdr.paper_white = 0.0f;                                 // 0: the system's SDR white level (Windows), else 200 nits
 hdr.peak = 0.0f;                                        // 0: the display's peak (ImPlatform_GetDisplayInfo), else 1000 nits
 ImPlatform_SetHdr(&hdr);                                // Applied by the next ImPlatform_GfxCheck
@@ -466,8 +468,9 @@ if (ImPlatform_PushRenderTarget(ImPlatform_GetHdrContentTarget(), false))
 
 The UI plane is opaque under Dear ImGui's windows: content shows where nothing of the UI is drawn (a window with
 `ImGuiWindowFlags_NoBackground`) or where the application makes the UI transparent (the demo's ramp draws zeros with the
-`Opaque` blend preset). JP2499 is Juan Pablo Zambrano's picture formation with its default controls; the pass matches
-Alwan's implementation. Secondary viewports stay SDR, which the system shows at its SDR white level.
+`Opaque` blend preset). The display mappers: JP2499, Juan Pablo Zambrano's picture formation with its default
+controls; BT.2390, the ITU's EETF (unchanged below its knee, then rolled off to the display's peak in PQ) on the
+largest channel; extended Reinhard on luminance; Clip. The pass matches Alwan's implementations of JP2499 and BT.2390. Secondary viewports stay SDR, which the system shows at its SDR white level.
 `ImPlatformDemo --hdr-test` reads the final pass back for SDR, scRGB and HDR10 and checks JP2499; the Platform window has
 the settings and a ramp of scene values from 1/16 to 64; while HDR runs a small black window at the bottom right shows
 a square of peak white. `ImPlatformDemo --hdr [auto|sdr|hdr10|scrgb]` starts with HDR output.
@@ -873,7 +876,7 @@ ImPlatformDemo_Win32_DX12 --mesh-stream-test   # the same through ImPlatform_Dra
 ImPlatformDemo_Win32_DX12 --blend-test         # one program drawn with six blend presets (additive to lighten), set by name from draw callbacks
 ImPlatformDemo_Win32_DX12 --shader-async-test  # programs compiled asynchronously, a defines permutation, the log of a shader that fails
 ImPlatformDemo_Win32_DX12 --screenshot-test    # the main viewport captured and read back
-ImPlatformDemo_Win32_DX11 --hdr-test           # the HDR final pass read back: SDR, scRGB and HDR10 outputs, JP2499 against Alwan's values
+ImPlatformDemo_Win32_DX11 --hdr-test           # the HDR final pass read back: SDR, scRGB and HDR10 outputs, the display mappers against Alwan's values
 ImPlatformDemo_SDL3_OpenGL3 --pen-test         # SDL3: synthetic pen events come out as pen samples (exit 2 elsewhere)
 ImPlatformDemo_SDL3_OpenGL3 --touch-test       # two fingers touch, spread, turn and lift, then a trackpad pinch: touch points and gesture (exit 2 on GLFW)
 ImPlatformDemo_Win32_DX11 --drop-test          # a drag with a file and a URL enters, moves, drops, leaves: the drop events (exit 2 on GLFW off Windows)

@@ -1,6 +1,6 @@
 // dear imgui: Graphics API Abstraction - HDR output shared by the backends
 // The settings (ImPlatform_SetHdr), what they resolve to on the window's display, the final pass's constants and its
-// HLSL. The final pass tonemaps the content plane (linear Rec.709, half float) to the display, composites the UI plane
+// HLSL. The final pass maps the content plane (linear Rec.709, half float) to the display, composites the UI plane
 // (8-bit, sRGB encoded and premultiplied as Dear ImGui blends it) over it in the UI's encoding, so the UI keeps the
 // pixels it has in SDR, and encodes the result for the swap chain.
 // JP2499 is Juan Pablo Zambrano's picture formation (jedypod/JP2499, Jp-DRT.dctl), with its default controls.
@@ -11,7 +11,7 @@
 
 #include <math.h>
 
-static ImPlatform_HdrDesc g_HdrDesc = { ImPlatform_HdrOutput_Off, ImPlatform_Tonemap_JP2499, 0.0f, 0.0f };
+static ImPlatform_HdrDesc g_HdrDesc = { ImPlatform_HdrOutput_Off, ImPlatform_DisplayMapper_JP2499, 0.0f, 0.0f, 0.0f };
 
 extern "C" {
 
@@ -19,7 +19,7 @@ bool g_ImPlatform_HdrChanged = false;
 
 IMPLATFORM_API ImPlatform_HdrDesc ImPlatform_HdrDesc_Default(void)
 {
-    ImPlatform_HdrDesc desc = { ImPlatform_HdrOutput_Auto, ImPlatform_Tonemap_JP2499, 0.0f, 0.0f };
+    ImPlatform_HdrDesc desc = { ImPlatform_HdrOutput_Auto, ImPlatform_DisplayMapper_JP2499, 0.0f, 0.0f, 0.0f };
     return desc;
 }
 
@@ -129,6 +129,13 @@ static void ImPlatform_Hdr_Rows(const ImPlatform_Mat3& m, float* out)
     }
 }
 
+// SMPTE ST 2084 inverse EOTF: nits to the PQ signal
+static double ImPlatform_Hdr_Pq(double nits)
+{
+    const double y = pow(nits / 10000.0, 0.1593017578125);
+    return pow((0.8359375 + 18.8515625 * y) / (1.0 + 18.6875 * y), 78.84375);
+}
+
 void ImPlatform_Hdr_Constants(ImPlatform_HdrOutput output, float paper_white, float peak, ImPlatform_HdrConstants* out)
 {
     // The default controls of Jp-DRT.dctl
@@ -158,7 +165,12 @@ void ImPlatform_Hdr_Constants(ImPlatform_HdrOutput output, float paper_white, fl
     out->params[0] = paper_white;
     out->params[1] = peak;
     out->params[2] = (float)output;
-    out->params[3] = (float)g_HdrDesc.tonemap;
+    out->params[3] = (float)g_HdrDesc.display_mapper;
+    const float content_peak = g_HdrDesc.content_peak > 0.0f ? g_HdrDesc.content_peak : 10000.0f;
+    out->mapping[0] = content_peak;
+    out->mapping[1] = (float)ImPlatform_Hdr_Pq(content_peak);
+    out->mapping[2] = (float)ImPlatform_Hdr_Pq(peak);
+    out->mapping[3] = 0.0f;
 }
 
 const char* ImPlatform_Hdr_HLSL(void)
@@ -171,8 +183,9 @@ cbuffer HdrConstants : register(b0)
     float4 inset[3];
     float4 outset_inv[3];
     float4 tonescale;   // m, s, c, flare
-    float4 params;      // paper white, peak, output (2 SDR, 3 HDR10, 4 scRGB), tonemap (0 JP2499, 1 clip)
+    float4 params;      // paper white, peak, output (2 SDR, 3 HDR10, 4 scRGB), mapper (0 JP2499, 1 BT2390, 2 Reinhard, 3 clip)
     float4 clear_color;
+    float4 mapping;     // content peak (nits), PQ of the content peak, PQ of the peak
 };
 
 float4 vs_main(uint id : SV_VertexID) : SV_Position
@@ -231,6 +244,45 @@ float3 pq_encode(float3 nits)
     return pow((0.8359375 + 18.8515625 * y) / (1.0 + 18.6875 * y), 78.84375);
 }
 
+float pq_decode(float e)
+{
+    float p = pow(saturate(e), 1.0 / 78.84375);
+    return pow(max(p - 0.8359375, 0.0) / (18.8515625 - 18.6875 * p), 1.0 / 0.1593017578125) * 10000.0;
+}
+
+// BT.2390 EETF (BT.2408 Annex 5), black levels 0: the largest channel's PQ value rolled off from the content peak to
+// the display's above the knee, the color scaled with it. Display-linear in and out, 1.0 = paper white
+float3 bt2390(float3 c)
+{
+    float m = max(c.r, max(c.g, c.b));
+    if (m <= 0.0)
+        return float3(0.0, 0.0, 0.0);
+    float e1 = saturate(pq_encode(m * params.x).x / mapping.y);
+    float max_lum = mapping.z / mapping.y;
+    float ks = 1.5 * max_lum - 0.5;
+    float e2 = e1;
+    if (ks < 1.0 && e1 >= ks)
+    {
+        float t = (e1 - ks) / (1.0 - ks);
+        float t2 = t * t, t3 = t2 * t;
+        e2 = (2.0 * t3 - 3.0 * t2 + 1.0) * ks + (t3 - 2.0 * t2 + t) * (1.0 - ks) + (-2.0 * t3 + 3.0 * t2) * max_lum;
+    }
+    return c * (pq_decode(e2 * mapping.y) / params.x / m);
+}
+
+// Extended Reinhard on Rec.709 luminance, in units of the display's peak: the content peak lands on the peak
+float3 reinhard(float3 c)
+{
+    float l = dot(c, float3(0.2126, 0.7152, 0.0722));
+    if (l <= 0.0)
+        return float3(0.0, 0.0, 0.0);
+    float top = params.y / params.x;
+    float white = max(mapping.x / params.y, 1.0);
+    float x = l / top;
+    float y = x * (1.0 + x / (white * white)) / (1.0 + x);
+    return c * (y * top / l);
+}
+
 static const float3x3 rec709_to_rec2020 =
 {
     0.6274040, 0.3292820, 0.0433136,
@@ -238,13 +290,26 @@ static const float3x3 rec709_to_rec2020 =
     0.0163916, 0.0880132, 0.8955950
 };
 
+// The display mapper: display-linear Rec.709 out, 1.0 = paper white
+float3 display_map(float3 scene)
+{
+    float3 display = min(scene, params.y / params.x);
+    if (params.w < 0.5)
+        display = jp2499(scene);
+    else if (params.w < 1.5)
+        display = bt2390(scene);
+    else if (params.w < 2.5)
+        display = reinhard(scene);
+    return display;
+}
+
 float4 ps_main(float4 position : SV_Position) : SV_Target
 {
     int3 p = int3(position.xy, 0);
     float4 content = content_plane.Load(p);
     float4 ui = ui_plane.Load(p);
     float3 scene = content.a > 0.0 ? content.rgb / content.a : 0.0;
-    float3 display = params.w > 0.5 ? min(scene, params.y / params.x) : jp2499(scene);
+    float3 display = display_map(scene);
     float3 background = srgb_encode(max(display, 0.0)) * content.a + clear_color.rgb * (1.0 - content.a);
     float3 encoded = ui.rgb + background * (1.0 - ui.a);
     if (params.z < 2.5)

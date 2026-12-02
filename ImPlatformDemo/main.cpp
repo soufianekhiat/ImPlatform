@@ -1490,19 +1490,23 @@ static int ImPlatformDemo_HdrTest()
 	{
 		const char* name;
 		ImPlatform_HdrOutput output;
-		ImPlatform_Tonemap tonemap;
-		float paper_white, peak;
+		ImPlatform_DisplayMapper mapper;
+		float paper_white, peak, content_peak;
 		unsigned short content[ 3 ];	// Half floats
 		float want_content[ 3 ];		// Nits; negative: the clear color (Off has no content plane)
 	};
 	const HdrCase cases[] = {
-		{ "SDR clip", ImPlatform_HdrOutput_SDR, ImPlatform_Tonemap_Clip, 200.0f, 1000.0f, { 0x3800, 0x3800, 0x3800 }, { 100.0f, 100.0f, 100.0f } },
-		{ "scRGB clip", ImPlatform_HdrOutput_scRGB, ImPlatform_Tonemap_Clip, 200.0f, 1000.0f, { 0x3800, 0x3800, 0x3800 }, { 100.0f, 100.0f, 100.0f } },
-		{ "HDR10 clip", ImPlatform_HdrOutput_HDR10, ImPlatform_Tonemap_Clip, 200.0f, 1000.0f, { 0x3800, 0x3800, 0x3800 }, { 100.0f, 100.0f, 100.0f } },
+		{ "SDR clip", ImPlatform_HdrOutput_SDR, ImPlatform_DisplayMapper_Clip, 200.0f, 1000.0f, 0.0f, { 0x3800, 0x3800, 0x3800 }, { 100.0f, 100.0f, 100.0f } },
+		{ "scRGB clip", ImPlatform_HdrOutput_scRGB, ImPlatform_DisplayMapper_Clip, 200.0f, 1000.0f, 0.0f, { 0x3800, 0x3800, 0x3800 }, { 100.0f, 100.0f, 100.0f } },
+		{ "HDR10 clip", ImPlatform_HdrOutput_HDR10, ImPlatform_DisplayMapper_Clip, 200.0f, 1000.0f, 0.0f, { 0x3800, 0x3800, 0x3800 }, { 100.0f, 100.0f, 100.0f } },
 		// Back from a flip model swap chain, which a window cannot leave for the bit-block transfer kind
-		{ "Off after HDR10", ImPlatform_HdrOutput_Off, ImPlatform_Tonemap_Clip, 200.0f, 1000.0f, { 0, 0, 0 }, { -1.0f, -1.0f, -1.0f } },
+		{ "Off after HDR10", ImPlatform_HdrOutput_Off, ImPlatform_DisplayMapper_Clip, 200.0f, 1000.0f, 0.0f, { 0, 0, 0 }, { -1.0f, -1.0f, -1.0f } },
 		// Alwan, peak 500 nits: (4, 1, 0.25) -> (2.457625, 0.973104, 0.265153) at 100 nits
-		{ "scRGB JP2499", ImPlatform_HdrOutput_scRGB, ImPlatform_Tonemap_JP2499, 100.0f, 500.0f, { 0x4400, 0x3C00, 0x3400 }, { 245.7625f, 97.3104f, 26.5153f } },
+		{ "scRGB JP2499", ImPlatform_HdrOutput_scRGB, ImPlatform_DisplayMapper_JP2499, 100.0f, 500.0f, 0.0f, { 0x4400, 0x3C00, 0x3400 }, { 245.7625f, 97.3104f, 26.5153f } },
+		// Alwan's BT.2390 EETF, mastered for 1000 nits, display 500: 400 nits -> 394.1666
+		{ "scRGB BT2390", ImPlatform_HdrOutput_scRGB, ImPlatform_DisplayMapper_BT2390, 100.0f, 500.0f, 1000.0f, { 0x4400, 0x4400, 0x4400 }, { 394.1666f, 394.1666f, 394.1666f } },
+		// Reinhard, peak 5 paper whites, white 2 peaks: x = 0.8 -> 0.8 (1 + 0.8 / 4) / 1.8 peaks = 266.67 nits
+		{ "scRGB Reinhard", ImPlatform_HdrOutput_scRGB, ImPlatform_DisplayMapper_Reinhard, 100.0f, 500.0f, 1000.0f, { 0x4400, 0x4400, 0x4400 }, { 266.6667f, 266.6667f, 266.6667f } },
 	};
 	const ImVec4 clear( 0.5f, 0.5f, 0.5f, 1.0f );
 	int failures = 0;
@@ -1510,9 +1514,10 @@ static int ImPlatformDemo_HdrTest()
 	{
 		ImPlatform_HdrDesc desc = ImPlatform_HdrDesc_Default();
 		desc.output = test.output;
-		desc.tonemap = test.tonemap;
+		desc.display_mapper = test.mapper;
 		desc.paper_white = test.paper_white;
 		desc.peak = test.peak;
+		desc.content_peak = test.content_peak;
 		ImPlatform_SetHdr( &desc );
 		ImPlatform_GfxCheck();
 		float paper_white = 0.0f, peak = 0.0f;
@@ -1916,7 +1921,7 @@ static bool DescribeColorProfile( const unsigned char* icc, int size, char* out,
 #if IMPLATFORM_GFX_SUPPORT_HDR && IMPLATFORM_GFX_SUPPORT_SHADER_PARTS
 // The HDR samples: content drawn into the content plane, and the same rectangle made transparent in the UI plane (an
 // opaque draw of zeros) so the content shows there. Content: a ramp of scene values from 1/16 to 64 in four hues, or
-// a white of 1000, which every tonemap takes to the peak.
+// a white of 1000, which every display mapper takes to the peak.
 enum HdrContent { HdrContent_Ramp, HdrContent_Hole, HdrContent_PeakWhite, HdrContent_Count };
 static ImPlatform_ShaderProgram g_HdrPrograms[ HdrContent_Count ] = {};
 struct HdrDraw
@@ -1926,7 +1931,7 @@ struct HdrDraw
 };
 static HdrDraw g_HdrDraws[ 2 ];		// The Platform window's ramp, the peak white window's square
 
-static ImPlatform_HdrDesc g_DemoHdr = { ImPlatform_HdrOutput_Off, ImPlatform_Tonemap_JP2499, 0.0f, 0.0f };	// The Platform window's settings
+static ImPlatform_HdrDesc g_DemoHdr = { ImPlatform_HdrOutput_Off, ImPlatform_DisplayMapper_JP2499, 0.0f, 0.0f, 0.0f };	// The Platform window's settings
 
 static bool CreateHdrPrograms()
 {
@@ -2059,11 +2064,13 @@ static void PlatformDemo()
 		ImGui::SetNextItemWidth( ImPlatform_EmSize( 8.0f ) );
 		hdr_changed |= ImGui::Combo( "Output", (int*)&hdr.output, "Off\0Auto\0SDR\0HDR10\0scRGB\0" );
 		ImGui::SetNextItemWidth( ImPlatform_EmSize( 8.0f ) );
-		hdr_changed |= ImGui::Combo( "Tonemap", (int*)&hdr.tonemap, "JP2499\0Clip\0" );
+		hdr_changed |= ImGui::Combo( "Display mapper", (int*)&hdr.display_mapper, "JP2499\0BT.2390\0Reinhard\0Clip\0" );
 		ImGui::SetNextItemWidth( ImPlatform_EmSize( 8.0f ) );
 		hdr_changed |= ImGui::SliderFloat( "Paper white (nits, 0: system)", &hdr.paper_white, 0.0f, 500.0f, "%.0f" );
 		ImGui::SetNextItemWidth( ImPlatform_EmSize( 8.0f ) );
 		hdr_changed |= ImGui::SliderFloat( "Peak (nits, 0: display)", &hdr.peak, 0.0f, 4000.0f, "%.0f" );
+		ImGui::SetNextItemWidth( ImPlatform_EmSize( 8.0f ) );
+		hdr_changed |= ImGui::SliderFloat( "Content peak (nits, 0: 10000)", &hdr.content_peak, 0.0f, 10000.0f, "%.0f" );
 		if ( hdr_changed )
 			ImPlatform_SetHdr( &hdr );
 		float paper_white = 0.0f, peak = 0.0f;

@@ -534,8 +534,9 @@ typedef struct ImPlatform_HdrConstants
     float inset[12];        // JP2499's hue geometry: 3 rows of 3, padded to 4
     float outset_inv[12];
     float tonescale[4];     // m, s, c, flare
-    float params[4];        // paper white (nits), peak (nits), ImPlatform_HdrOutput, ImPlatform_Tonemap
+    float params[4];        // paper white (nits), peak (nits), ImPlatform_HdrOutput, ImPlatform_DisplayMapper
     float clear[4];         // The clear color, premultiplied, encoded as Dear ImGui's colors
+    float mapping[4];       // content peak (nits), PQ of the content peak, PQ of the peak, 0
 } ImPlatform_HdrConstants;
 
 extern bool g_ImPlatform_HdrChanged;     // ImPlatform_SetHdr was called: the backend applies it in ImPlatform_GfxCheck
