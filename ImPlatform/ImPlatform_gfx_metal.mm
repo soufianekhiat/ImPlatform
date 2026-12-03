@@ -14,8 +14,18 @@
 #import <Metal/Metal.h>
 #import <QuartzCore/QuartzCore.h>
 
-#ifdef IM_PLATFORM_APPLE
-    #import <Cocoa/Cocoa.h>
+#import <Cocoa/Cocoa.h>
+
+// Native window access for the GLFW and SDL platform backends (see ImPlatform_Metal_GetNSWindow).
+#if defined(IM_CURRENT_PLATFORM) && (IM_CURRENT_PLATFORM == IM_PLATFORM_GLFW)
+    #define GLFW_EXPOSE_NATIVE_COCOA
+    #include <GLFW/glfw3.h>
+    #include <GLFW/glfw3native.h>
+#elif defined(IM_CURRENT_PLATFORM) && (IM_CURRENT_PLATFORM == IM_PLATFORM_SDL2)
+    #include <SDL.h>
+    #include <SDL_syswm.h>
+#elif defined(IM_CURRENT_PLATFORM) && (IM_CURRENT_PLATFORM == IM_PLATFORM_SDL3)
+    #include <SDL3/SDL.h>
 #endif
 
 // Global state
@@ -32,6 +42,9 @@ static void* g_MetalBinaryArchive = nullptr; // id<MTLBinaryArchive>
 // Saved state for Begin/EndRenderToTexture
 static id<MTLCommandBuffer>        g_RTCommandBuffer  = nil;
 static id<MTLRenderCommandEncoder> g_RTRenderEncoder  = nil;
+
+// The drawable of the current frame: acquired in GfxAPINewFrame, rendered into by GfxAPIRender, presented by GfxAPISwapBuffer.
+static id<CAMetalDrawable>         g_Drawable         = nil;
 
 // Sampler override state - [filter][wrap]: filter 0=Nearest 1=Linear, wrap 0=Clamp 1=Wrap 2=Mirror
 static void* g_MetalSamplers[2][3]  = {};  // id<MTLSamplerState>
@@ -267,18 +280,35 @@ void ImPlatform_Gfx_CleanupDevice_Metal(ImPlatform_GfxData_Metal* pData)
     }
 }
 
+// Returns the NSWindow* of the application window, or nullptr when the platform backend cannot provide one.
+static void* ImPlatform_Metal_GetNSWindow(void)
+{
+#if defined(IM_CURRENT_PLATFORM) && (IM_CURRENT_PLATFORM == IM_PLATFORM_GLFW)
+    return (__bridge void*)glfwGetCocoaWindow(ImPlatform_App_GetGLFWWindow());
+#elif defined(IM_CURRENT_PLATFORM) && (IM_CURRENT_PLATFORM == IM_PLATFORM_SDL2)
+    SDL_SysWMinfo wm_info;
+    SDL_VERSION(&wm_info.version);
+    if (!SDL_GetWindowWMInfo(ImPlatform_App_GetSDL2Window(), &wm_info))
+        return nullptr;
+    return (__bridge void*)wm_info.info.cocoa.window;
+#elif defined(IM_CURRENT_PLATFORM) && (IM_CURRENT_PLATFORM == IM_PLATFORM_SDL3)
+    SDL_PropertiesID props = SDL_GetWindowProperties(ImPlatform_App_GetSDL3Window());
+    return SDL_GetPointerProperty(props, SDL_PROP_WINDOW_COCOA_WINDOW_POINTER, nullptr);
+#else
+    return nullptr;
+#endif
+}
+
 // ImPlatform API - InitGfxAPI
 IMPLATFORM_API bool ImPlatform_InitGfxAPI(void)
 {
-#ifdef IM_PLATFORM_APPLE
-    // TODO: Get NSWindow from Apple platform backend
-    // void* pNSWindow = ImPlatform_App_GetNSWindow();
-    // void* pLayer = ImPlatform_Gfx_CreateDevice_Metal(pNSWindow, &g_GfxData);
-    // return (pLayer != nullptr);
-    return false; // Not implemented - need Apple platform backend
-#else
-    return false;
-#endif
+    void* pNSWindow = ImPlatform_Metal_GetNSWindow();
+    if (!pNSWindow)
+    {
+        fprintf(stderr, "ImPlatform Metal: no NSWindow from the platform backend\n");
+        return false;
+    }
+    return ImPlatform_Gfx_CreateDevice_Metal(pNSWindow, &g_GfxData) != nullptr;
 }
 
 // ImPlatform API - InitGfx
@@ -323,7 +353,28 @@ IMPLATFORM_API void ImPlatform_GfxAPINewFrame(void)
 {
     @autoreleasepool {
         CAMetalLayer* layer = (__bridge CAMetalLayer*)g_GfxData.pMetalLayer;
-        ImGui_ImplMetal_NewFrame((__bridge MTLRenderPassDescriptor*)g_GfxData.pRenderPassDescriptor);
+
+        // The layer was assigned by hand (layer-hosting view), so AppKit does not size it: follow the content view.
+        void* pNSWindow = ImPlatform_Metal_GetNSWindow();
+        if (pNSWindow)
+        {
+            NSWindow* window = (__bridge NSWindow*)pNSWindow;
+            NSView* view = window.contentView;
+            CGSize backing = [view convertSizeToBacking:view.bounds.size];
+            if (backing.width > 0 && backing.height > 0)
+            {
+                layer.frame = view.bounds;
+                layer.contentsScale = window.backingScaleFactor;
+                layer.drawableSize = backing;
+            }
+        }
+
+        // Dear ImGui reads the target pixel format from the descriptor's texture, so the drawable is acquired first.
+        if (!g_Drawable)
+            g_Drawable = [layer nextDrawable];
+        MTLRenderPassDescriptor* renderPassDesc = (__bridge MTLRenderPassDescriptor*)g_GfxData.pRenderPassDescriptor;
+        renderPassDesc.colorAttachments[0].texture = g_Drawable ? g_Drawable.texture : nil;
+        ImGui_ImplMetal_NewFrame(renderPassDesc);
     }
 }
 
@@ -332,13 +383,15 @@ IMPLATFORM_API bool ImPlatform_GfxAPIClear(ImVec4 const vClearColor)
 {
     @autoreleasepool {
         CAMetalLayer* layer = (__bridge CAMetalLayer*)g_GfxData.pMetalLayer;
-        id<CAMetalDrawable> drawable = [layer nextDrawable];
-        if (!drawable)
+        if (!g_Drawable)
+            g_Drawable = [layer nextDrawable];
+        if (!g_Drawable)
             return false;
 
         MTLRenderPassDescriptor* renderPassDesc = (__bridge MTLRenderPassDescriptor*)g_GfxData.pRenderPassDescriptor;
-        renderPassDesc.colorAttachments[0].texture = drawable.texture;
+        renderPassDesc.colorAttachments[0].texture = g_Drawable.texture;
         renderPassDesc.colorAttachments[0].loadAction = MTLLoadActionClear;
+        renderPassDesc.colorAttachments[0].storeAction = MTLStoreActionStore;   // The default, DontCare, discards the frame.
         renderPassDesc.colorAttachments[0].clearColor = MTLClearColorMake(
             vClearColor.x * vClearColor.w,
             vClearColor.y * vClearColor.w,
@@ -368,6 +421,7 @@ IMPLATFORM_API bool ImPlatform_GfxAPIRender(ImVec4 const vClearColor)
         ImPlatform_RenderDrawDataWrapper(ImGui::GetDrawData(), commandBuffer, renderEncoder);
 
         [renderEncoder endEncoding];
+        [commandBuffer commit];     // Presented by GfxAPISwapBuffer on the same queue, so it runs after this pass.
 
         return true;
     }
@@ -397,14 +451,15 @@ IMPLATFORM_API void ImPlatform_GfxViewportPost(void)
 IMPLATFORM_API bool ImPlatform_GfxAPISwapBuffer(void)
 {
     @autoreleasepool {
-        CAMetalLayer* layer = (__bridge CAMetalLayer*)g_GfxData.pMetalLayer;
-        id<CAMetalDrawable> drawable = [layer nextDrawable];
+        if (!g_Drawable)
+            return false;
 
         id<MTLCommandQueue> commandQueue = (__bridge id<MTLCommandQueue>)g_GfxData.pCommandQueue;
         id<MTLCommandBuffer> commandBuffer = [commandQueue commandBuffer];
 
-        [commandBuffer presentDrawable:drawable];
+        [commandBuffer presentDrawable:g_Drawable];
         [commandBuffer commit];
+        g_Drawable = nil;
 
         return true;
     }
