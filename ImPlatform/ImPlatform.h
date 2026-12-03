@@ -1356,7 +1356,11 @@ typedef enum ImPlatform_DisplayMapper
     // result, s = peak / paper white, so their white reaches the peak and their dark part stays near the SDR one
     ImPlatform_DisplayMapper_AgX,           // Troy Sobotka's AgX, the SB2383 base look (Alwan's default parameters)
     ImPlatform_DisplayMapper_Hable,         // John Hable's filmic curve (Uncharted 2), exposure bias 2, white 11.2
-    ImPlatform_DisplayMapper_ACESFitted     // Krzysztof Narkowicz's fit of the ACES 1 RRT + ODT, per channel
+    ImPlatform_DisplayMapper_ACESFitted,    // Krzysztof Narkowicz's fit of the ACES 1 RRT + ODT, per channel
+    ImPlatform_DisplayMapper_AgXPunchy,     // AgX with Alwan's punchy grade on its encoded output: power 1.35, saturation 1.4
+    ImPlatform_DisplayMapper_AgXGolden,     // AgX with Alwan's golden grade: slope (1, 0.9, 0.5), power 0.8, saturation 1.3
+    ImPlatform_DisplayMapper_PBRNeutral,    // Khronos PBR Neutral: base colors kept up to 0.76, then a hue-keeping shoulder
+    ImPlatform_DisplayMapper_Lottes         // Timothy Lottes's GDC 2016 curve, per channel: 0.18 -> 0.267, 8 -> 1
 } ImPlatform_DisplayMapper;
 
 typedef struct ImPlatform_HdrDesc

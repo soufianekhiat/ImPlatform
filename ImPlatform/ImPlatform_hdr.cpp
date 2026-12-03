@@ -317,7 +317,8 @@ static const float3x3 agx_inset =
     0.035939723, 0.034284604, 0.929775673
 };
 
-float3 agx(float3 c)
+// AgX's output before the sRGB EOTF, which its looks grade
+float3 agx_encoded(float3 c)
 {
     float3 x = mul(agx_inset, max(c, 0.0));
     x = saturate((log2(max(x, 1e-10)) + 12.47393) / (4.026069 + 12.47393));
@@ -325,7 +326,52 @@ float3 agx(float3 c)
     float3 scale = x < px ? -0.522289216 : 0.790467949;
     float3 X = 2.4 * (x - px) / scale;
     float3 h = X / pow(1.0 + pow(abs(X), 1.5), 1.0 / 1.5);
-    return srgb_decode(saturate(h * scale + 0.458656));
+    return saturate(h * scale + 0.458656);
+}
+
+float3 agx(float3 c)
+{
+    return srgb_decode(agx_encoded(c));
+}
+
+// An AgX look: Alwan's ASC CDL (slope, power, saturation around Rec.709 luma) on the encoded output
+float3 agx_look(float3 c, float3 slope, float power, float saturation)
+{
+    float3 x = pow(saturate(agx_encoded(c) * slope), power);
+    float luma = dot(x, float3(0.2126, 0.7152, 0.0722));
+    return srgb_decode(saturate(luma + saturation * (x - luma)));
+}
+
+// Khronos PBR Neutral
+float3 pbr_neutral(float3 c)
+{
+    const float start = 0.8 - 0.04;
+    const float desaturation = 0.15;
+    float x = min(c.r, min(c.g, c.b));
+    float offset = x < 0.08 ? x - 6.25 * x * x : 0.04;
+    c -= offset;
+    float peak = max(c.r, max(c.g, c.b));
+    float3 result = c;
+    if (peak >= start)
+    {
+        const float d = 1.0 - start;
+        float new_peak = 1.0 - d * d / (peak + d - start);
+        c *= new_peak / peak;
+        float g = 1.0 - 1.0 / (desaturation * (peak - new_peak) + 1.0);
+        result = lerp(c, new_peak, g);
+    }
+    return result;
+}
+
+// Lottes 2016 with Alwan's defaults: contrast 1.6, shoulder 0.977, white at 8, 0.18 -> 0.267
+float3 lottes(float3 c)
+{
+    const float a = 1.6, d = 0.977, hdr_max = 8.0, mid_in = 0.18, mid_out = 0.267;
+    float pa = pow(hdr_max, a), pad = pow(hdr_max, a * d), ma = pow(mid_in, a), mad = pow(mid_in, a * d);
+    float b = (-ma + pa * mid_out) / ((pad - mad) * mid_out);
+    float k = (pad * ma - pa * mad * mid_out) / ((pad - mad) * mid_out);
+    float3 x = max(c, 0.0);
+    return saturate(pow(x, a) / (pow(x, a * d) * b + k));
 }
 
 // Hable 2010 as Alwan (colour-hdri) writes it, exposure bias 2, white 11.2
@@ -367,6 +413,14 @@ float3 display_map(float3 scene)
         display = hable(scene / s) * s;
     else if (mapper == 7)
         display = aces_fitted(scene / s) * s;
+    else if (mapper == 8)
+        display = agx_look(scene / s, float3(1.0, 1.0, 1.0), 1.35, 1.4) * s;
+    else if (mapper == 9)
+        display = agx_look(scene / s, float3(1.0, 0.9, 0.5), 0.8, 1.3) * s;
+    else if (mapper == 10)
+        display = pbr_neutral(max(scene, 0.0) / s) * s;
+    else if (mapper == 11)
+        display = lottes(scene / s) * s;
     return display;
 }
 

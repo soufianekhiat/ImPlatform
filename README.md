@@ -471,8 +471,9 @@ The UI plane is opaque under Dear ImGui's windows: content shows where nothing o
 `Opaque` blend preset). The display mappers: JP2499, Juan Pablo Zambrano's picture formation with its default
 controls; BT.2390, the ITU's EETF (unchanged below its knee, then rolled off to the display's peak in PQ) on the
 largest channel; extended Reinhard on luminance; Clip; Uchimura's Gran Turismo curve (its linear section kept, its
-shoulder up to the peak); and the SDR curves AgX (SB2383), Hable's filmic and Narkowicz's ACES fit, whose white is
-stretched to the peak with HDR. The pass matches Alwan's implementations of JP2499, BT.2390, AgX and Hable. Secondary viewports stay SDR, which the system shows at its SDR white level.
+shoulder up to the peak); and the SDR curves AgX (SB2383) and its punchy and golden looks, Hable's filmic,
+Narkowicz's ACES fit, Khronos PBR Neutral and Lottes, whose white is stretched to the peak with HDR. The pass matches
+Alwan's implementations of JP2499, BT.2390, AgX and its looks, Hable, PBR Neutral and Lottes. Secondary viewports stay SDR, which the system shows at its SDR white level.
 `ImPlatformDemo --hdr-test` reads the final pass back for SDR, scRGB and HDR10 and checks JP2499; the Platform window has
 the settings and a ramp of scene values from 1/16 to 64; while HDR runs a small black window at the bottom right shows
 a square of peak white. `ImPlatformDemo --hdr [auto|sdr|hdr10|scrgb]` starts with HDR output.
