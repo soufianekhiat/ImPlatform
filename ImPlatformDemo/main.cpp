@@ -2899,6 +2899,43 @@ static int ImPlatformDemo_ClipboardTest()
 	return ok ? 0 : 1;
 }
 
+// The window's title names the build's window library and graphics API, as "ImPlatform Demo - Win32-dx12"
+#if IM_CURRENT_PLATFORM == IM_PLATFORM_WIN32
+#define IMPLATFORM_DEMO_PLATFORM "Win32"
+#elif IM_CURRENT_PLATFORM == IM_PLATFORM_GLFW
+#define IMPLATFORM_DEMO_PLATFORM "GLFW"
+#elif IM_CURRENT_PLATFORM == IM_PLATFORM_SDL2
+#define IMPLATFORM_DEMO_PLATFORM "SDL2"
+#elif IM_CURRENT_PLATFORM == IM_PLATFORM_SDL3
+#define IMPLATFORM_DEMO_PLATFORM "SDL3"
+#elif IM_CURRENT_PLATFORM == IM_PLATFORM_APPLE
+#define IMPLATFORM_DEMO_PLATFORM "Cocoa"
+#else
+#define IMPLATFORM_DEMO_PLATFORM "unknown"
+#endif
+#if IM_CURRENT_GFX == IM_GFX_OPENGL3
+#define IMPLATFORM_DEMO_GFX "opengl3"
+#elif IM_CURRENT_GFX == IM_GFX_DIRECTX9
+#define IMPLATFORM_DEMO_GFX "dx9"
+#elif IM_CURRENT_GFX == IM_GFX_DIRECTX10
+#define IMPLATFORM_DEMO_GFX "dx10"
+#elif IM_CURRENT_GFX == IM_GFX_DIRECTX11
+#define IMPLATFORM_DEMO_GFX "dx11"
+#elif IM_CURRENT_GFX == IM_GFX_DIRECTX12
+#define IMPLATFORM_DEMO_GFX "dx12"
+#elif IM_CURRENT_GFX == IM_GFX_VULKAN
+#define IMPLATFORM_DEMO_GFX "vulkan"
+#elif IM_CURRENT_GFX == IM_GFX_METAL
+#define IMPLATFORM_DEMO_GFX "metal"
+#elif IM_CURRENT_GFX == IM_GFX_WGPU
+#define IMPLATFORM_DEMO_GFX "webgpu"
+#elif IM_CURRENT_GFX == IM_GFX_CUSTOM
+#define IMPLATFORM_DEMO_GFX "custom"
+#else
+#define IMPLATFORM_DEMO_GFX "unknown"
+#endif
+static const char* const g_DemoTitle = "ImPlatform Demo - " IMPLATFORM_DEMO_PLATFORM "-" IMPLATFORM_DEMO_GFX;
+
 int main( int argc, char** argv )
 {
 #ifndef __EMSCRIPTEN__	// The self-tests and --dump-msl are not built for the web
@@ -2998,7 +3035,7 @@ int main( int argc, char** argv )
 	// Using the new C API
 	bool bGood;
 
-	bGood = ImPlatform_CreateWindow( "ImPlatform Demo", ImVec2( 100, 100 ), 1024, 764 );
+	bGood = ImPlatform_CreateWindow( g_DemoTitle, ImVec2( 100, 100 ), 1024, 764 );
 	if ( !bGood )
 	{
 		fprintf( stderr, "ImPlatform: Cannot create window.\n" );
@@ -3371,7 +3408,7 @@ int main( int argc, char** argv )
 			grid_top = titleBarHeight;
 			if ( ImPlatform_BeginCustomTitleBar( titleBarHeight ) )
 			{
-				ImGui::Text("ImPlatform Demo");
+				ImGui::TextUnformatted(g_DemoTitle);
 				ImVec2 buttonSize = ImPlatform_EmToVec2(2.0f, 1.5f);
 				float buttonsWidth = buttonSize.x * 3.0f + ImGui::GetStyle().ItemSpacing.x * 2.0f;
 				ImGui::SameLine(ImGui::GetWindowWidth() - buttonsWidth);
