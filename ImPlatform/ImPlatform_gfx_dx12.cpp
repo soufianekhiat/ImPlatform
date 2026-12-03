@@ -133,6 +133,22 @@ struct ImPlatform_ShaderProgramData_DX12;
 static ImPlatform_ShaderProgramData_DX12* g_P12_Program = NULL;
 static UINT64 g_P12_PushedConstants = 0;
 static bool ImP12_PushedTargetSize(UINT* width, UINT* height);     // A target pushed by ImPlatform_PushRenderTarget.
+static DXGI_FORMAT ImP12_CurrentTargetFormat();     // The format of the target draw callbacks render into.
+
+// HDR output (ImPlatform_SetHdr): while it runs, the UI plane is the frame's main target in place of the back buffer,
+// and the final pass draws both planes into the back buffer
+static ImPlatform_HdrOutput  g_HdrOutput = ImPlatform_HdrOutput_Off;
+static ImPlatform_HdrConstants g_HdrConstants = {};
+static ImTextureID           g_HdrUi = 0;           // RGBA8 render texture: Dear ImGui's draws
+static ImTextureID           g_HdrContent = 0;      // RGBA16F render texture: ImPlatform_GetHdrContentTarget
+static ID3D12RootSignature*  g_HdrRoot = NULL;
+static ID3D12PipelineState*  g_HdrPSO = NULL;
+static DXGI_FORMAT           g_HdrPSOFormat = DXGI_FORMAT_UNKNOWN;     // The swap chain format g_HdrPSO draws to
+static void ImPlatform_DX12_CreateHdrPlanes(UINT width, UINT height);
+static void ImPlatform_DX12_DestroyHdrPlanes();
+static void ImPlatform_DX12_ApplyHdr();
+static void ImPlatform_DX12_HdrBegin(ID3D12GraphicsCommandList* list);
+static void ImPlatform_DX12_HdrPass(ID3D12GraphicsCommandList* list, UINT back_buffer);
 
 // Helper functions
 static void CreateRenderTarget()
@@ -151,6 +167,8 @@ static void CreateRenderTarget()
         D3D12_RESOURCE_DESC bbDesc = g_GfxData.pRenderTargetResource[0]->GetDesc();
         g_ImPlatform_BackbufferW = (unsigned int)bbDesc.Width;
         g_ImPlatform_BackbufferH = (unsigned int)bbDesc.Height;
+        if (g_HdrOutput != ImPlatform_HdrOutput_Off)
+            ImPlatform_DX12_CreateHdrPlanes((UINT)bbDesc.Width, bbDesc.Height);
     }
 }
 
@@ -185,6 +203,7 @@ static void WaitForPendingOperations()
 static void CleanupRenderTarget()
 {
     WaitForPendingOperations();
+    ImPlatform_DX12_DestroyHdrPlanes();
 
     for (UINT i = 0; i < IM_DX12_NUM_BACK_BUFFERS; i++)
     {
@@ -401,6 +420,12 @@ bool ImPlatform_Gfx_CreateDevice_DX12(HWND hWnd, ImPlatform_GfxData_DX12* pData)
 void ImPlatform_Gfx_CleanupDevice_DX12(ImPlatform_GfxData_DX12* pData)
 {
     CleanupRenderTarget();
+    if (g_HdrPSO)  { g_HdrPSO->Release();  g_HdrPSO = NULL; }
+    if (g_HdrRoot) { g_HdrRoot->Release(); g_HdrRoot = NULL; }
+    g_HdrPSOFormat = DXGI_FORMAT_UNKNOWN;
+    if (g_HdrOutput != ImPlatform_HdrOutput_Off)
+        g_ImPlatform_HdrChanged = true;     // A new device starts with an 8-bit swap chain and no planes: applied again
+    g_HdrOutput = ImPlatform_HdrOutput_Off;
 
     if (pData->pSwapChain) { pData->pSwapChain->SetFullscreenState(false, NULL); pData->pSwapChain->Release(); pData->pSwapChain = NULL; }
     if (pData->hSwapChainWaitableObject != NULL) { CloseHandle(pData->hSwapChainWaitableObject); }
@@ -502,6 +527,12 @@ IMPLATFORM_API bool ImPlatform_GfxCheck(void)
     }
     g_GfxData.bSwapChainOccluded = false;
 
+    if (g_ImPlatform_HdrChanged)
+    {
+        g_ImPlatform_HdrChanged = false;
+        ImPlatform_DX12_ApplyHdr();
+    }
+
     return true;
 }
 
@@ -542,6 +573,12 @@ IMPLATFORM_API bool ImPlatform_GfxAPIClear(ImVec4 const vClearColor)
     g_GfxData.pCommandList->ClearRenderTargetView(g_GfxData.renderTargetDescriptor[backBufferIdx], clear_color_with_alpha, 0, NULL);
     g_GfxData.pCommandList->OMSetRenderTargets(1, &g_GfxData.renderTargetDescriptor[backBufferIdx], FALSE, NULL);
     g_GfxData.pCommandList->SetDescriptorHeaps(1, &g_GfxData.pSrvDescHeap);
+    if (g_HdrOutput != ImPlatform_HdrOutput_Off)
+    {
+        // Both planes transparent: the final pass puts the clear color where neither covers
+        memcpy(g_HdrConstants.clear, clear_color_with_alpha, sizeof(clear_color_with_alpha));
+        ImPlatform_DX12_HdrBegin(g_GfxData.pCommandList);
+    }
     return true;
 }
 
@@ -570,6 +607,8 @@ IMPLATFORM_API bool ImPlatform_GfxAPIRender(ImVec4 const vClearColor)
 
     // Submit the main viewport before rendering secondary viewports (same order as upstream example_win32_directx12)
     UINT backBufferIdx = g_GfxData.pSwapChain->GetCurrentBackBufferIndex();
+    if (g_HdrOutput != ImPlatform_HdrOutput_Off)
+        ImPlatform_DX12_HdrPass(g_GfxData.pCommandList, backBufferIdx);
     D3D12_RESOURCE_BARRIER barrier = {};
     barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
     barrier.Flags = D3D12_RESOURCE_BARRIER_FLAG_NONE;
@@ -957,9 +996,11 @@ static void ImP12_ProgramBlend(D3D12_RENDER_TARGET_BLEND_DESC& rt, unsigned int 
 // The program's pipeline for Dear ImGui's vertex layout and the program's blending, created on first use and kept in
 // meshPSOs: pipelines of an earlier blending stay there, as command lists being recorded may still use them. NULL (kept
 // too) for a program written for ImPlatform_DrawMesh: its own vertex layout and root signature do not fit.
-static ID3D12PipelineState* ImP12_ImGuiPipeline(ImPlatform_ShaderProgramData_DX12* program)
+static ID3D12PipelineState* ImP12_ImGuiPipeline(ImPlatform_ShaderProgramData_DX12* program, DXGI_FORMAT format = DXGI_FORMAT_R8G8B8A8_UNORM)
 {
-    const std::string key = "imgui|" + std::to_string(program->blend);
+    std::string key = "imgui|" + std::to_string(program->blend);
+    if (format != DXGI_FORMAT_R8G8B8A8_UNORM)
+        key += "|" + std::to_string((int)format);     // A render target of another format (the HDR content plane)
     auto it = program->meshPSOs.find(key);
     if (it != program->meshPSOs.end())
         return it->second;
@@ -992,7 +1033,7 @@ static ID3D12PipelineState* ImP12_ImGuiPipeline(ImPlatform_ShaderProgramData_DX1
     psoDesc.InputLayout = { inputLayout, 3 };
     psoDesc.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
     psoDesc.NumRenderTargets = 1;
-    psoDesc.RTVFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;  // Match the swapchain format
+    psoDesc.RTVFormats[0] = format;
     psoDesc.SampleDesc.Count = 1;
 
     ID3D12PipelineState* pso = NULL;
@@ -1351,8 +1392,11 @@ static void ImP12_BindProgram(ID3D12GraphicsCommandList* list, ImPlatform_Shader
     }
     else
         return;
-    if (program_data->pPSO)
-        list->SetPipelineState(program_data->pPSO);
+    const DXGI_FORMAT format = ImP12_CurrentTargetFormat();
+    ID3D12PipelineState* pso = format == DXGI_FORMAT_UNKNOWN || format == DXGI_FORMAT_R8G8B8A8_UNORM ? program_data->pPSO
+                             : ImP12_ImGuiPipeline(program_data, format);
+    if (pso)
+        list->SetPipelineState(pso);
     list->SetGraphicsRootSignature(program_data->pRootSignature);
     g_P12_Program = program_data;
 
@@ -2405,7 +2449,8 @@ static void ImPlatform_RunRenderPass()
     g_PassRunning = NULL;
     ImP12_Transition(list, *t, t->rest);
     const UINT back = g_GfxData.pSwapChain->GetCurrentBackBufferIndex();
-    list->OMSetRenderTargets(1, &g_GfxData.renderTargetDescriptor[back], FALSE, NULL);
+    ImP12_Texture* ui = g_HdrUi ? ImP12_Find(g_HdrUi) : NULL;
+    list->OMSetRenderTargets(1, ui ? &ui->rtv : &g_GfxData.renderTargetDescriptor[back], FALSE, NULL);
 }
 static void ImPlatform_DX12_DeferRelease(IUnknown* object) { ImP12_DeferRelease(object); }
 
@@ -3373,11 +3418,23 @@ static bool ImP12_CurrentTarget(ImP12_Target* out)
     if (!g_GfxData.pSwapChain || (rendering && g_CurrentDrawData && g_CurrentDrawData->OwnerViewport != NULL
                                   && g_CurrentDrawData->OwnerViewport != ImGui::GetMainViewport()))
         return false;
+    ImP12_Texture* ui = g_HdrUi ? ImP12_Find(g_HdrUi) : NULL;
+    if (ui)
+    {
+        *out = { ui->res, D3D12_RESOURCE_STATE_RENDER_TARGET, ui->rtv, ui->w, ui->h, NULL };
+        return true;
+    }
     const UINT back = g_GfxData.pSwapChain->GetCurrentBackBufferIndex();
     ID3D12Resource* res = g_GfxData.pRenderTargetResource[back];
     const D3D12_RESOURCE_DESC desc = res->GetDesc();
     *out = { res, D3D12_RESOURCE_STATE_RENDER_TARGET, g_GfxData.renderTargetDescriptor[back], (UINT)desc.Width, desc.Height, NULL };
     return true;
+}
+
+static DXGI_FORMAT ImP12_CurrentTargetFormat()
+{
+    ImP12_Target target;
+    return ImP12_CurrentTarget(&target) ? target.res->GetDesc().Format : DXGI_FORMAT_UNKNOWN;
 }
 
 static bool ImP12_PushedTargetSize(UINT* width, UINT* height)
@@ -3424,7 +3481,8 @@ IMPLATFORM_API bool ImPlatform_PushRenderTarget(ImTextureID texture, bool clear)
     ID3D12GraphicsCommandList* list = ImP12_CallbackList();
     ImP12_Texture* t = ImP12_Find(texture);
     ImP12_Target current;
-    if (!list || !t || !t->rtv.ptr || t->format != DXGI_FORMAT_R8G8B8A8_UNORM || t == g_PassRunning || g_P12_PushedTargets.contains(t)
+    if (!list || !t || !t->rtv.ptr || (t->format != DXGI_FORMAT_R8G8B8A8_UNORM && t->format != DXGI_FORMAT_R16G16B16A16_FLOAT)
+        || t == g_PassRunning || g_P12_PushedTargets.contains(t)
         || !ImP12_CurrentTarget(&current))
         return false;
     ImP12_Barrier(list, t->res, t->rest, D3D12_RESOURCE_STATE_RENDER_TARGET);
@@ -3592,7 +3650,11 @@ IMPLATFORM_API void ImPlatform_DrawIndexed(unsigned int primitive_type, unsigned
         index_count = ib->ib_desc.index_count - start_index;    // The rest of the buffer
     if ((UINT64)start_index + index_count > ib->ib_desc.index_count || !ImP12_BufferDrawn(vb) || !ImP12_BufferDrawn(ib))
         return;
-    std::string key = "callback|" + std::to_string(prog->blend) + "|" + std::to_string(primitive_type) + "|" + std::to_string(vb->vb_desc.vertex_stride);
+    DXGI_FORMAT format = ImP12_CurrentTargetFormat();
+    if (format == DXGI_FORMAT_UNKNOWN)
+        format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    std::string key = "callback|" + std::to_string(prog->blend) + "|" + std::to_string(primitive_type) + "|" + std::to_string(vb->vb_desc.vertex_stride)
+                    + "|" + std::to_string((int)format);
     for (size_t i = 0; i < vb->attributes.size(); i++)
         key += "|" + std::to_string((int)vb->attributes[i].format) + ":" + std::to_string(vb->attributes[i].offset) + ":" + vb->semantics[i];
     ID3D12PipelineState*& pso = prog->meshPSOs[key];
@@ -3610,7 +3672,7 @@ IMPLATFORM_API void ImPlatform_DrawIndexed(unsigned int primitive_type, unsigned
                                                          D3D12_PRIMITIVE_TOPOLOGY_TYPE_POINT };
         pd.PrimitiveTopologyType = types[primitive_type];
         pd.NumRenderTargets = 1;
-        pd.RTVFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;      // The ImGui pipeline's target format
+        pd.RTVFormats[0] = format;
         pd.SampleDesc.Count = 1;
         pd.SampleMask = UINT_MAX;
         pd.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
@@ -3634,6 +3696,231 @@ IMPLATFORM_API void ImPlatform_DrawIndexed(unsigned int primitive_type, unsigned
     const D3D_PRIMITIVE_TOPOLOGY topologies[3] = { D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST, D3D_PRIMITIVE_TOPOLOGY_LINELIST, D3D_PRIMITIVE_TOPOLOGY_POINTLIST };
     list->IASetPrimitiveTopology(topologies[primitive_type]);
     list->DrawIndexedInstanced(index_count, 1, start_index, 0, 0);
+}
+
+// ============================================================================
+// HDR output - DirectX 12 Implementation
+// ============================================================================
+
+static void ImPlatform_DX12_CreateHdrPlanes(UINT width, UINT height)
+{
+    ImPlatform_TextureDesc desc = ImPlatform_TextureDesc_Default(width, height);
+    desc.format = ImPlatform_PixelFormat_RGBA8;
+    g_HdrUi = ImPlatform_CreateRenderTexture(&desc);
+    desc.format = ImPlatform_PixelFormat_RGBA16F;
+    g_HdrContent = ImPlatform_CreateRenderTexture(&desc);
+}
+
+static void ImPlatform_DX12_DestroyHdrPlanes()
+{
+    if (g_HdrUi)      ImPlatform_DestroyTexture(g_HdrUi);
+    if (g_HdrContent) ImPlatform_DestroyTexture(g_HdrContent);
+    g_HdrUi = g_HdrContent = 0;
+}
+
+// The swap chain's format for an output: 8-bit for Off and SDR
+static DXGI_FORMAT ImPlatform_DX12_HdrFormat(ImPlatform_HdrOutput output)
+{
+    return output == ImPlatform_HdrOutput_HDR10 ? DXGI_FORMAT_R10G10B10A2_UNORM
+         : output == ImPlatform_HdrOutput_scRGB ? DXGI_FORMAT_R16G16B16A16_FLOAT : DXGI_FORMAT_R8G8B8A8_UNORM;
+}
+
+// The final pass: root constants b0 (ImPlatform_HdrConstants), t0 the content plane, t1 the UI plane, one pipeline for
+// the swap chain's format
+static bool ImPlatform_DX12_CreateHdrPass(DXGI_FORMAT format)
+{
+    ID3D12Device* device = g_GfxData.pDevice;
+    if (!g_HdrRoot)
+    {
+        D3D12_DESCRIPTOR_RANGE ranges[2] = {};
+        D3D12_ROOT_PARAMETER params[3] = {};
+        params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+        params[0].Constants.ShaderRegister = 0;
+        params[0].Constants.Num32BitValues = sizeof(ImPlatform_HdrConstants) / 4;
+        params[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+        for (UINT i = 0; i < 2; i++)
+        {
+            ranges[i].RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
+            ranges[i].NumDescriptors = 1;
+            ranges[i].BaseShaderRegister = i;
+            params[1 + i].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+            params[1 + i].DescriptorTable.NumDescriptorRanges = 1;
+            params[1 + i].DescriptorTable.pDescriptorRanges = &ranges[i];
+            params[1 + i].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+        }
+        D3D12_ROOT_SIGNATURE_DESC desc = {};
+        desc.NumParameters = 3;
+        desc.pParameters = params;
+        ID3DBlob* blob = NULL;
+        ID3DBlob* errors = NULL;
+        if (SUCCEEDED(D3D12SerializeRootSignature(&desc, D3D_ROOT_SIGNATURE_VERSION_1, &blob, &errors)))
+            device->CreateRootSignature(0, blob->GetBufferPointer(), blob->GetBufferSize(), IID_PPV_ARGS(&g_HdrRoot));
+        if (blob)   blob->Release();
+        if (errors) errors->Release();
+        if (!g_HdrRoot)
+            return false;
+    }
+    if (g_HdrPSO && g_HdrPSOFormat == format)
+        return true;
+    if (g_HdrPSO)
+        ImPlatform_DX12_DeferRelease(g_HdrPSO);     // Frames in flight may still draw with it
+    g_HdrPSO = NULL;
+    const char* source = ImPlatform_Hdr_HLSL();
+    const char* entries[2] = { "vs_main", "ps_main" };
+    const char* targets[2] = { "vs_5_0", "ps_5_0" };
+    ID3DBlob* code[2] = {};
+    for (int i = 0; i < 2; i++)
+    {
+        ID3DBlob* errors = NULL;
+        D3DCompile(source, strlen(source), "ImPlatform_hdr", NULL, NULL, entries[i], targets[i], 0, 0, &code[i], &errors);
+        if (errors)
+        {
+            fprintf(stderr, "[ImPlatform HDR] %s\n", (const char*)errors->GetBufferPointer());
+            errors->Release();
+        }
+    }
+    if (code[0] && code[1])
+    {
+        D3D12_GRAPHICS_PIPELINE_STATE_DESC pd = {};
+        pd.pRootSignature = g_HdrRoot;
+        pd.VS = { code[0]->GetBufferPointer(), code[0]->GetBufferSize() };
+        pd.PS = { code[1]->GetBufferPointer(), code[1]->GetBufferSize() };
+        pd.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+        pd.SampleMask = UINT_MAX;
+        pd.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+        pd.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+        pd.RasterizerState.DepthClipEnable = TRUE;
+        pd.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+        pd.NumRenderTargets = 1;
+        pd.RTVFormats[0] = format;
+        pd.SampleDesc.Count = 1;
+        if (FAILED(device->CreateGraphicsPipelineState(&pd, IID_PPV_ARGS(&g_HdrPSO))))
+            g_HdrPSO = NULL;
+    }
+    for (int i = 0; i < 2; i++)
+        if (code[i])
+            code[i]->Release();
+    g_HdrPSOFormat = g_HdrPSO ? format : DXGI_FORMAT_UNKNOWN;
+    return g_HdrPSO != NULL;
+}
+
+// The back buffers in the output's format and color space (a flip model swap chain changes format on ResizeBuffers).
+// False when the output's cannot be had: the swap chain is 8-bit then.
+static bool ImPlatform_DX12_SetSwapChainFormat(ImPlatform_HdrOutput output)
+{
+    IDXGISwapChain3* swap_chain = g_GfxData.pSwapChain;
+    DXGI_SWAP_CHAIN_DESC1 desc = {};
+    swap_chain->GetDesc1(&desc);
+    const ImPlatform_HdrOutput attempts[2] = { output, ImPlatform_HdrOutput_SDR };
+    for (int i = 0; i < 2; i++)
+    {
+        const DXGI_COLOR_SPACE_TYPE space = attempts[i] == ImPlatform_HdrOutput_HDR10 ? DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020
+                                          : attempts[i] == ImPlatform_HdrOutput_scRGB ? DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709
+                                          : DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
+        if (SUCCEEDED(swap_chain->ResizeBuffers(0, 0, 0, ImPlatform_DX12_HdrFormat(attempts[i]), desc.Flags))
+            && SUCCEEDED(swap_chain->SetColorSpace1(space)))
+            return i == 0;
+    }
+    return false;
+}
+
+static void ImPlatform_DX12_ApplyHdr()
+{
+    float paper_white = 0.0f, peak = 0.0f;
+    ImPlatform_HdrOutput output = ImPlatform_Hdr_Resolve(&paper_white, &peak);
+    if (output == g_HdrOutput)
+    {
+        // Same swap chain and planes (Auto resolving to what runs, paper white or peak changed): the constants only
+        ImPlatform_Hdr_Constants(output, paper_white, peak, &g_HdrConstants);
+        return;
+    }
+    CleanupRenderTarget();      // Waits for the GPU: no back buffer or plane is in use
+    if (ImPlatform_DX12_HdrFormat(g_HdrOutput) != ImPlatform_DX12_HdrFormat(output) && !ImPlatform_DX12_SetSwapChainFormat(output))
+    {
+        fprintf(stderr, "[ImPlatform HDR] no swap chain for the output %d: SDR\n", (int)output);
+        if (output != ImPlatform_HdrOutput_Off)
+            output = ImPlatform_HdrOutput_SDR;
+        peak = paper_white;
+    }
+    if (output != ImPlatform_HdrOutput_Off && !ImPlatform_DX12_CreateHdrPass(ImPlatform_DX12_HdrFormat(output)))
+    {
+        if (ImPlatform_DX12_HdrFormat(output) != DXGI_FORMAT_R8G8B8A8_UNORM)
+            ImPlatform_DX12_SetSwapChainFormat(ImPlatform_HdrOutput_Off);
+        output = ImPlatform_HdrOutput_Off;
+    }
+    g_HdrOutput = output;
+    ImPlatform_Hdr_Constants(output, paper_white, peak, &g_HdrConstants);
+    CreateRenderTarget();       // And the planes, while HDR runs
+}
+
+// At the frame's clear: the UI plane becomes the main target, the content plane is cleared on the work list, which runs
+// before the frame's list (so copies recorded there into the plane later in the frame are kept)
+static void ImPlatform_DX12_HdrBegin(ID3D12GraphicsCommandList* list)
+{
+    ImP12_Texture* ui = ImP12_Find(g_HdrUi);
+    ImP12_Texture* content = ImP12_Find(g_HdrContent);
+    ID3D12GraphicsCommandList* work = content ? ImP12_List() : NULL;
+    if (!ui || !work)
+        return;
+    const float transparent[4] = { 0, 0, 0, 0 };
+    ImP12_Barrier(list, ui->res, ui->rest, D3D12_RESOURCE_STATE_RENDER_TARGET);
+    list->ClearRenderTargetView(ui->rtv, transparent, 0, NULL);
+    list->OMSetRenderTargets(1, &ui->rtv, FALSE, NULL);
+    ImP12_Transition(work, *content, D3D12_RESOURCE_STATE_RENDER_TARGET);
+    work->ClearRenderTargetView(content->rtv, transparent, 0, NULL);
+}
+
+static void ImPlatform_DX12_HdrPass(ID3D12GraphicsCommandList* list, UINT back_buffer)
+{
+    ImP12_Texture* ui = ImP12_Find(g_HdrUi);
+    ImP12_Texture* content = ImP12_Find(g_HdrContent);
+    if (!ui || !content || !g_HdrPSO)
+        return;
+    ImP12_Barrier(list, ui->res, D3D12_RESOURCE_STATE_RENDER_TARGET, ui->rest);
+    list->OMSetRenderTargets(1, &g_GfxData.renderTargetDescriptor[back_buffer], FALSE, NULL);
+    const D3D12_VIEWPORT viewport = { 0.0f, 0.0f, (float)g_ImPlatform_BackbufferW, (float)g_ImPlatform_BackbufferH, 0.0f, 1.0f };
+    const D3D12_RECT scissor = { 0, 0, (LONG)g_ImPlatform_BackbufferW, (LONG)g_ImPlatform_BackbufferH };
+    list->RSSetViewports(1, &viewport);
+    list->RSSetScissorRects(1, &scissor);
+    list->SetDescriptorHeaps(1, &g_GfxData.pSrvDescHeap);
+    list->SetGraphicsRootSignature(g_HdrRoot);
+    list->SetPipelineState(g_HdrPSO);
+    list->SetGraphicsRoot32BitConstants(0, sizeof(ImPlatform_HdrConstants) / 4, &g_HdrConstants, 0);
+    list->SetGraphicsRootDescriptorTable(1, content->srv_vis_gpu);
+    list->SetGraphicsRootDescriptorTable(2, ui->srv_vis_gpu);
+    list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    list->DrawInstanced(3, 1, 0, 0);
+}
+
+IMPLATFORM_API ImPlatform_HdrOutput ImPlatform_GetHdrOutput(float* paper_white, float* peak)
+{
+    const bool on = g_HdrOutput != ImPlatform_HdrOutput_Off;
+    if (paper_white) *paper_white = on ? g_HdrConstants.params[0] : 0.0f;
+    if (peak)        *peak = on ? g_HdrConstants.params[1] : 0.0f;
+    return g_HdrOutput;
+}
+
+IMPLATFORM_API ImTextureID ImPlatform_GetHdrContentTarget(void)
+{
+    return g_HdrContent;
+}
+
+// After ImPlatform_GfxAPIRender: the back buffer the frame presents, copied on the work list, which is submitted before
+// the present
+IMPLATFORM_API bool ImPlatform_CopyHdrOutput(ImTextureID dst)
+{
+    ImP12_Texture* t = ImP12_Find(dst);
+    if (!t || !g_GfxData.pSwapChain)
+        return false;
+    ID3D12Resource* back = g_GfxData.pRenderTargetResource[g_GfxData.pSwapChain->GetCurrentBackBufferIndex()];
+    ID3D12GraphicsCommandList* list = back ? ImP12_List() : NULL;
+    if (!list || back->GetDesc().Format != t->format)
+        return false;
+    ImP12_Transition(list, *t, D3D12_RESOURCE_STATE_COPY_DEST);
+    ImP12_Barrier(list, back, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    list->CopyResource(t->res, back);
+    ImP12_Barrier(list, back, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_PRESENT);
+    return true;
 }
 
 #endif // IM_GFX_DIRECTX12

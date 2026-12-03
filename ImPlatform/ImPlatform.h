@@ -279,7 +279,7 @@
     #endif
     // HDR output with a UI plane and a content plane: ImPlatform_SetHdr ... ImPlatform_CopyHdrOutput
     #ifndef IMPLATFORM_GFX_SUPPORT_HDR
-        #define IMPLATFORM_GFX_SUPPORT_HDR IMPLATFORM_GFX_IN(IM_GFX_DIRECTX11)
+        #define IMPLATFORM_GFX_SUPPORT_HDR IMPLATFORM_GFX_IN(IM_GFX_DIRECTX11 | IM_GFX_DIRECTX12)
     #endif
 #endif
 

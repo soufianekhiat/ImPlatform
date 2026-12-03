@@ -441,7 +441,7 @@ DirectX 11 reports the loss and leaves the restart to the application (`ImPlatfo
 there). `ImPlatformDemo --device-lost-test` removes the device on purpose (`ImPlatform_GfxDebugRemoveDevice()`),
 recreates it and reads a frame back.
 
-#### HDR Output (when `IMPLATFORM_GFX_SUPPORT_HDR` is enabled: DirectX 11)
+#### HDR Output (when `IMPLATFORM_GFX_SUPPORT_HDR` is enabled: DirectX 11, 12)
 
 With HDR the main viewport is drawn in two planes. Dear ImGui's draws go to the UI plane, 8-bit and sRGB encoded as
 without HDR; the application draws its HDR content (linear Rec.709, premultiplied) into the content plane. A final pass
@@ -733,7 +733,7 @@ between backends:
 | `COMPUTE` | `CreateStorageTexture`, `DispatchCompute` | | | x | x | 4.3+ | x | | |
 | `DEPTH_DRAW` | `CreateRenderTextureWithDepth`, `DrawMesh` | | | x | x | | | | |
 | `DEVICE_CONTROL` | `GfxDeviceLost`, `GfxRecreateDevice`, `GfxAdapterName`, testing aids | | | x | x | | | | |
-| `HDR` | `SetHdr`, `GetHdrOutput`, `GetHdrContentTarget`, `CopyHdrOutput` | | | x | | | | | |
+| `HDR` | `SetHdr`, `GetHdrOutput`, `GetHdrContentTarget`, `CopyHdrOutput` | | | x | x | | | | |
 
 `ImPlatform_SupportsReadback()`, `SupportsCompute()` and `SupportsDepthDraw()` are declared on every backend and
 answer at run time (OpenGL compute needs a 4.3 context). Custom shaders (`IMPLATFORM_GFX_SUPPORT_CUSTOM_SHADER`) are on every
