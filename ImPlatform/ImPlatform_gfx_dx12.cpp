@@ -1383,7 +1383,11 @@ static void ImP12_BindProgram(ID3D12GraphicsCommandList* list, ImPlatform_Shader
     UINT target_w = 0, target_h = 0;
     if (ImP12_PushedTargetSize(&target_w, &target_h))
     {
-        L = 0.0f; R = (float)target_w; T = 0.0f; B = (float)target_h;
+        // From the draw data's origin, as Dear ImGui's own draws in the target: a viewport not at (0, 0) (multi-viewport)
+        // would otherwise shift a program's draws from the others.
+        const ImVec2 pos = draw_data ? draw_data->DisplayPos : ImVec2(0.0f, 0.0f);
+        const ImVec2 scale = draw_data && draw_data->FramebufferScale.x > 0.0f ? draw_data->FramebufferScale : ImVec2(1.0f, 1.0f);
+        L = pos.x; R = pos.x + (float)target_w / scale.x; T = pos.y; B = pos.y + (float)target_h / scale.y;
     }
     else if (draw_data)
     {
