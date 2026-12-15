@@ -1,0 +1,40 @@
+<!doctype html>
+<!-- ImPlatform's page for an Emscripten build (emcc --shell-file): the canvas fills the page and follows its size and
+     the screen's rotation. On a phone the page does not zoom nor pan (the canvas takes every touch, see
+     ImPlatform_app_glfw.cpp), and the on-screen keyboard shrinks the page instead of covering it
+     (interactive-widget=resizes-content). An application that cannot start calls showError(text). Adapted from
+     Dear ImGui's examples/libs/emscripten/shell_minimal.html (MIT). -->
+<html lang="en-us">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, minimum-scale=1, user-scalable=no, viewport-fit=cover, interactive-widget=resizes-content"/>
+    <meta name="mobile-web-app-capable" content="yes">
+    <title>ImPlatform</title>
+    <style>
+      html, body { margin: 0; height: 100%; overflow: hidden; overscroll-behavior: none; background-color: #0f0f12; }
+      #canvas { position: fixed; left: 0; top: 0; width: 100%; height: 100%; display: block; border: 0; outline: none;
+                touch-action: none; user-select: none; -webkit-user-select: none; -webkit-tap-highlight-color: transparent; }
+      #status { position: fixed; left: 0; right: 0; top: 40%; padding: 1em; display: none; color: #ddd;
+                font: 16px/1.4 system-ui, sans-serif; text-align: center; white-space: pre-line; }
+    </style>
+  </head>
+  <body>
+    <canvas id="canvas" tabindex="-1" oncontextmenu="event.preventDefault()"></canvas>
+    <div id="status"></div>
+    <script type="text/javascript">
+      function showError(text) {
+        var status = document.getElementById('status');
+        status.textContent = text;
+        status.style.display = 'block';
+      }
+      var Module = {
+        print: function() { console.log(Array.prototype.slice.call(arguments).join(' ')); },
+        printErr: function() { console.error(Array.prototype.slice.call(arguments).join(' ')); },
+        canvas: document.getElementById('canvas'),
+        onAbort: function(what) { showError('The application stopped: ' + what); }
+      };
+      window.addEventListener('error', function(e) { console.error('onerror: ' + e.message); });
+    </script>
+    {{{ SCRIPT }}}
+  </body>
+</html>

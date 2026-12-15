@@ -10,6 +10,7 @@
 #include <string.h>  // For memset, memcpy
 #include "../imgui/backends/imgui_impl_opengl3.h"
 #ifdef __EMSCRIPTEN__
+#include <emscripten/html5.h>
 #include <emscripten/html5_webgl.h>
 // WebGL 2: GL entry points from the WebGL context (the loader would look for a desktop OpenGL library). Those WebGL
 // does not have are null, and what needs them reports itself unsupported.
@@ -578,6 +579,40 @@ IMPLATFORM_API bool ImPlatform_InitGfxAPI(void)
 #endif
 }
 
+#ifdef __EMSCRIPTEN__
+// WebGL's context lost (the GPU process restarted, the page long in the background), then given back by the browser
+// with none of its objects: frames are skipped meanwhile, then Dear ImGui's renderer and ImPlatform's samplers are
+// made again (ImPlatform_GfxCheck; Dear ImGui makes its textures again). What the application made through ImPlatform
+// (textures, shaders, programs) draws nothing afterwards.
+enum ImPlatform_WebGLState { ImPlatform_WebGL_InUse, ImPlatform_WebGL_Lost, ImPlatform_WebGL_Restored };
+static ImPlatform_WebGLState g_WebGLState = ImPlatform_WebGL_InUse;
+
+static EM_BOOL ImPlatform_WebGL_OnContextEvent(int type, const void*, void*)
+{
+    g_WebGLState = type == EMSCRIPTEN_EVENT_WEBGLCONTEXTLOST ? ImPlatform_WebGL_Lost : ImPlatform_WebGL_Restored;
+    return EM_TRUE;     // The loss' default prevented: the browser may give the context back.
+}
+#endif
+
+// Create 6 sampler objects for all filter/wrap combinations (GL 3.3+)
+static void ImPlatform_GL_CreateSamplers(void)
+{
+    if (glGenSamplers_Ptr && glSamplerParameteri_Ptr)
+    {
+        static const GLint kMinMag[2] = { 0x2600 /*GL_NEAREST*/, 0x2601 /*GL_LINEAR*/ };
+        static const GLint kWrap[3]   = { 0x812F /*GL_CLAMP_TO_EDGE*/, 0x2901 /*GL_REPEAT*/, 0x8370 /*GL_MIRRORED_REPEAT*/ };
+        for (int f = 0; f < 2; ++f)
+        for (int w = 0; w < 3; ++w)
+        {
+            glGenSamplers_Ptr(1, &g_Samplers[f][w]);
+            glSamplerParameteri_Ptr(g_Samplers[f][w], 0x2801 /*GL_TEXTURE_MIN_FILTER*/, kMinMag[f]);
+            glSamplerParameteri_Ptr(g_Samplers[f][w], 0x2800 /*GL_TEXTURE_MAG_FILTER*/, kMinMag[f]);
+            glSamplerParameteri_Ptr(g_Samplers[f][w], 0x2802 /*GL_TEXTURE_WRAP_S*/,     kWrap[w]);
+            glSamplerParameteri_Ptr(g_Samplers[f][w], 0x2803 /*GL_TEXTURE_WRAP_T*/,     kWrap[w]);
+        }
+    }
+}
+
 // ImPlatform API - InitGfx
 IMPLATFORM_API bool ImPlatform_InitGfx(void)
 {
@@ -587,6 +622,13 @@ IMPLATFORM_API bool ImPlatform_InitGfx(void)
 
 #ifdef __EMSCRIPTEN__
     imgl3wInit2(ImPlatform_WebGLProc);      // The loader's table, which ImPlatform's own GL calls go through.
+    static bool context_events = false;
+    if (!context_events)
+    {
+        emscripten_set_webglcontextlost_callback("#canvas", nullptr, false, ImPlatform_WebGL_OnContextEvent);
+        emscripten_set_webglcontextrestored_callback("#canvas", nullptr, false, ImPlatform_WebGL_OnContextEvent);
+        context_events = true;
+    }
 #endif
     if (!ImGui_ImplOpenGL3_Init(glsl_version))
         return false;
@@ -616,21 +658,7 @@ IMPLATFORM_API bool ImPlatform_InitGfx(void)
     glGetProgramBinary_Ptr = (PFNGLGETPROGRAMBINARYPROC)imgl3wGetProcAddress("glGetProgramBinary");
 #endif
 
-    // Create 6 sampler objects for all filter/wrap combinations (GL 3.3+)
-    if (glGenSamplers_Ptr && glSamplerParameteri_Ptr)
-    {
-        static const GLint kMinMag[2] = { 0x2600 /*GL_NEAREST*/, 0x2601 /*GL_LINEAR*/ };
-        static const GLint kWrap[3]   = { 0x812F /*GL_CLAMP_TO_EDGE*/, 0x2901 /*GL_REPEAT*/, 0x8370 /*GL_MIRRORED_REPEAT*/ };
-        for (int f = 0; f < 2; ++f)
-        for (int w = 0; w < 3; ++w)
-        {
-            glGenSamplers_Ptr(1, &g_Samplers[f][w]);
-            glSamplerParameteri_Ptr(g_Samplers[f][w], 0x2801 /*GL_TEXTURE_MIN_FILTER*/, kMinMag[f]);
-            glSamplerParameteri_Ptr(g_Samplers[f][w], 0x2800 /*GL_TEXTURE_MAG_FILTER*/, kMinMag[f]);
-            glSamplerParameteri_Ptr(g_Samplers[f][w], 0x2802 /*GL_TEXTURE_WRAP_S*/,     kWrap[w]);
-            glSamplerParameteri_Ptr(g_Samplers[f][w], 0x2803 /*GL_TEXTURE_WRAP_T*/,     kWrap[w]);
-        }
-    }
+    ImPlatform_GL_CreateSamplers();
 
 #if defined(IM_CURRENT_PLATFORM) && (IM_CURRENT_PLATFORM == IM_PLATFORM_WIN32) && defined(IMGUI_HAS_VIEWPORT)
     // Win32+GL needs specific hooks for viewport, as there are specific things needed to tie Win32 and GL api.
@@ -661,6 +689,19 @@ IMPLATFORM_API bool ImPlatform_GfxCheck(void)
     {
         ::Sleep(10);
         return false;
+    }
+#endif
+#ifdef __EMSCRIPTEN__
+    if (g_WebGLState == ImPlatform_WebGL_Lost)
+        return false;
+    if (g_WebGLState == ImPlatform_WebGL_Restored)
+    {
+        // The old context's objects are gone: ImPlatform's forgotten, Dear ImGui's made again at its next frame (not
+        // ImGui_ImplOpenGL3_Shutdown(): it would also take the main viewport's window from the platform backend).
+        memset(g_Samplers, 0, sizeof(g_Samplers));
+        ImGui_ImplOpenGL3_DestroyDeviceObjects();
+        ImPlatform_GL_CreateSamplers();
+        g_WebGLState = ImPlatform_WebGL_InUse;
     }
 #endif
     return true;
@@ -896,7 +937,7 @@ IMPLATFORM_API bool ImPlatform_GfxAPISwapBuffer(void)
 {
 #if defined(IM_CURRENT_PLATFORM) && (IM_CURRENT_PLATFORM == IM_PLATFORM_WIN32)
     ::SwapBuffers(g_MainWindow.hDC);
-#elif defined(IM_CURRENT_PLATFORM) && (IM_CURRENT_PLATFORM == IM_PLATFORM_GLFW)
+#elif defined(IM_CURRENT_PLATFORM) && (IM_CURRENT_PLATFORM == IM_PLATFORM_GLFW) && !defined(__EMSCRIPTEN__)   // The browser presents the canvas
     glfwSwapBuffers(ImPlatform_App_GetGLFWWindow());
 #elif defined(IM_CURRENT_PLATFORM) && (IM_CURRENT_PLATFORM == IM_PLATFORM_SDL2)
     SDL_GL_SwapWindow(ImPlatform_App_GetSDL2Window());

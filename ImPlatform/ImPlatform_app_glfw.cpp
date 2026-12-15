@@ -14,6 +14,167 @@
 // Global state
 static ImPlatform_AppData_GLFW g_AppData = { 0 };
 
+#ifdef __EMSCRIPTEN__
+#include <emscripten.h>
+#include <emscripten/html5.h>
+
+// The page around the canvas: touch, the on-screen keyboard, the page going to the background. ImGui's units are CSS
+// pixels there; the device pixel ratio is the framebuffer scale (GLFW's framebuffer at the screen's resolution).
+
+static bool g_WebFingerLifted = false;     // The last finger lifted: ImGui's mouse leaves at the next events.
+
+// The canvas takes every touch (no page pan or zoom, no text selection, no tap highlight, no long-press menu).
+EM_JS(void, ImPlatform_Web_SetupCanvas, (const char* selector), {
+    var canvas = document.querySelector(UTF8ToString(selector));
+    if (!canvas)
+        return;
+    canvas.style.touchAction = 'none';
+    canvas.style.userSelect = 'none';
+    canvas.style.webkitUserSelect = 'none';
+    canvas.style.webkitTapHighlightColor = 'transparent';
+    canvas.addEventListener('contextmenu', function(e) { e.preventDefault(); });
+});
+
+EM_JS(int, ImPlatform_Web_CoarsePointer, (), {
+    return (window.matchMedia && window.matchMedia('(pointer: coarse)').matches) ? 1 : 0;
+});
+
+// ImPlatform_GetDpiScale() on the web: a finger needs larger controls than a mouse at the same CSS size.
+static float ImPlatform_Web_DpiScale(void)
+{
+    return ImPlatform_Web_CoarsePointer() ? 1.25f : 1.0f;
+}
+
+// Text typed on the on-screen keyboard (code points; 8 erases): from the hidden field below.
+extern "C" EMSCRIPTEN_KEEPALIVE void ImPlatform_Web_TextInput(int c)
+{
+    if (!ImGui::GetCurrentContext())
+        return;
+    ImGuiIO& io = ImGui::GetIO();
+    if (c == 8)
+    {
+        io.AddKeyEvent(ImGuiKey_Backspace, true);
+        io.AddKeyEvent(ImGuiKey_Backspace, false);
+    }
+    else if (c > 0)
+        io.AddInputCharacter((unsigned int)c);
+}
+
+// A phone shows its keyboard for a focused text field only: a hidden one, focused while ImGui wants text, under the
+// text cursor (the browser keeps it in view). Its text goes to ImGui as it changes, even while the keyboard composes a
+// word, then the field is emptied. It holds one space when empty, so an erase there still changes it. Physical keys do
+// not reach it: GLFW takes their key events (and their default) on the window.
+EM_JS(void, ImPlatform_Web_SetTextInput, (int on, float x, float y, float h), {
+    var input = Module['ImPlatformTextInput'];
+    if (!input)
+    {
+        input = document.createElement('input');
+        input.type = 'text';
+        input.setAttribute('autocomplete', 'off');
+        input.setAttribute('autocorrect', 'off');
+        input.setAttribute('autocapitalize', 'off');
+        input.setAttribute('spellcheck', 'false');
+        input.setAttribute('aria-hidden', 'true');
+        input.style.cssText = 'position:fixed;left:0;top:0;width:1px;height:1px;padding:0;border:0;margin:0;opacity:0;' +
+                              'font-size:16px;pointer-events:none;caret-color:transparent;';
+        var sent = ' ';
+        input.reset = function() { input.value = ' '; sent = ' '; input.setSelectionRange(1, 1); };
+        input.addEventListener('input', function(e) {
+            var now = Array.from(input.value), was = Array.from(sent), same = 0;
+            while (same < now.length && same < was.length && now[same] === was[same])
+                same++;
+            for (var i = same; i < was.length; i++)
+                _ImPlatform_Web_TextInput(8);
+            for (var i = same; i < now.length; i++)
+                _ImPlatform_Web_TextInput(now[i].codePointAt(0));
+            sent = input.value;
+            if (!e.isComposing)
+                input.reset();
+        });
+        input.addEventListener('compositionend', function() { input.reset(); });
+        document.body.appendChild(input);
+        Module['ImPlatformTextInput'] = input;
+    }
+    if (on)
+    {
+        var canvas = document.querySelector('#canvas');
+        var r = canvas ? canvas.getBoundingClientRect() : { left: 0, top: 0 };
+        input.style.left = (r.left + x) + 'px';
+        input.style.top = (r.top + y) + 'px';
+        input.style.height = Math.max(h, 1) + 'px';
+        if (document.activeElement !== input)
+        {
+            input.reset();
+            input.focus({ preventScroll: true });
+        }
+    }
+    else if (document.activeElement === input)
+        input.blur();
+});
+
+// Called by ImGui when the text input state or the text cursor changed (at the end of a frame).
+static void ImPlatform_Web_SetImeData(ImGuiContext*, ImGuiViewport*, ImGuiPlatformImeData* data)
+{
+    ImPlatform_Web_SetTextInput(data->WantTextInput || data->WantVisible, data->InputPos.x, data->InputPos.y, data->InputLineHeight);
+}
+
+// The fingers on the canvas, to ImPlatform's touch state. A capture listener: it runs before GLFW's own, which makes
+// mouse events of the first finger, so these reach ImGui tagged as touch.
+static EM_BOOL ImPlatform_Web_OnTouch(int type, const EmscriptenTouchEvent* e, void*)
+{
+    const bool down = type == EMSCRIPTEN_EVENT_TOUCHSTART || type == EMSCRIPTEN_EVENT_TOUCHMOVE;
+    if (ImGui::GetCurrentContext())
+        ImGui::GetIO().AddMouseSourceEvent(ImGuiMouseSource_TouchScreen);
+    for (int i = 0; i < e->numTouches; ++i)
+    {
+        const EmscriptenTouchPoint& t = e->touches[i];
+        if (t.isChanged)
+            ImPlatform_Touch_Set((unsigned long long)(unsigned int)t.identifier, (float)t.targetX, (float)t.targetY, -1.0f, down);
+    }
+    ImPlatform_TouchPoint any;
+    if (!down && ImPlatform_GetTouchPoints(&any, 1) == 0)
+        g_WebFingerLifted = true;
+    return EM_TRUE;     // Default prevented: no page pan or zoom, no mouse events made of the touch.
+}
+
+// A mouse after a finger: its events are the mouse's again.
+static EM_BOOL ImPlatform_Web_OnMouse(int, const EmscriptenMouseEvent*, void*)
+{
+    if (ImGui::GetCurrentContext())
+        ImGui::GetIO().AddMouseSourceEvent(ImGuiMouseSource_Mouse);
+    return EM_FALSE;
+}
+
+// The page hidden (another tab, the phone's home screen): the browser stops drawing it. Fingers down then never lift
+// on it, and keys held never come up: both released.
+static EM_BOOL ImPlatform_Web_OnVisibility(int, const EmscriptenVisibilityChangeEvent* e, void*)
+{
+    if (!e->hidden)
+        return EM_FALSE;
+    ImPlatform_TouchPoint points[16];
+    const int count = ImPlatform_GetTouchPoints(points, IM_ARRAYSIZE(points));
+    for (int i = 0; i < count; ++i)
+        ImPlatform_Touch_Set(points[i].id, points[i].x, points[i].y, -1.0f, false);
+    if (ImGui::GetCurrentContext())
+        ImGui::GetIO().AddFocusEvent(false);
+    return EM_FALSE;
+}
+
+static void ImPlatform_Web_Install(void)
+{
+    const char* canvas = "#canvas";
+    ImPlatform_Web_SetupCanvas(canvas);
+    emscripten_set_touchstart_callback(canvas, nullptr, true, ImPlatform_Web_OnTouch);
+    emscripten_set_touchmove_callback(canvas, nullptr, true, ImPlatform_Web_OnTouch);
+    emscripten_set_touchend_callback(canvas, nullptr, true, ImPlatform_Web_OnTouch);
+    emscripten_set_touchcancel_callback(canvas, nullptr, true, ImPlatform_Web_OnTouch);
+    emscripten_set_mousedown_callback(canvas, nullptr, true, ImPlatform_Web_OnMouse);
+    emscripten_set_mousemove_callback(canvas, nullptr, true, ImPlatform_Web_OnMouse);
+    emscripten_set_visibilitychange_callback(nullptr, false, ImPlatform_Web_OnVisibility);
+    ImGui::GetPlatformIO().Platform_SetImeDataFn = ImPlatform_Web_SetImeData;
+}
+#endif // __EMSCRIPTEN__
+
 // Error callback
 static void glfw_error_callback(int error, const char* description)
 {
@@ -27,8 +188,13 @@ static void glfw_content_scale_callback(GLFWwindow* window, float xscale, float 
     (void)xscale;
     (void)yscale;
     // The scale Dear ImGui's backend gives the window's monitor, as at creation: 1 where the framebuffer scale does
-    // the scaling (macOS, Wayland, the web), GLFW's content scale elsewhere.
+    // the scaling (macOS, Wayland), GLFW's content scale elsewhere. The web's follows the pointer (see above).
+#ifdef __EMSCRIPTEN__
+    IM_UNUSED(window);
+    g_AppData.fDpiScale = ImPlatform_Web_DpiScale();
+#else
     g_AppData.fDpiScale = ImGui_ImplGlfw_GetContentScaleForWindow(window);
+#endif
     ImPlatform_NotifyDpiChange(g_AppData.fDpiScale);
 }
 #endif
@@ -100,7 +266,11 @@ IMPLATFORM_API bool ImPlatform_CreateWindow(char const* pWindowsName, ImVec2 con
     // Query DPI scale (same helper as upstream examples: consistent with the monitor DpiScale reported by the backend,
     // handles legacy GLFW < 3.3 on Windows and returns 1.0f on Apple platforms which use FramebufferScale instead)
     float main_scale = ImGui_ImplGlfw_GetContentScaleForMonitor(glfwGetPrimaryMonitor());
+#ifdef __EMSCRIPTEN__
+    g_AppData.fDpiScale = ImPlatform_Web_DpiScale();      // The canvas' size is the page's (InitPlatform), not this one.
+#else
     g_AppData.fDpiScale = main_scale;
+#endif
 
     // Create window with graphics context
     g_AppData.pWindow = glfwCreateWindow((int)(uWidth * main_scale), (int)(uHeight * main_scale), pWindowsName, NULL, NULL);
@@ -148,7 +318,9 @@ IMPLATFORM_API bool ImPlatform_CreateWindow(char const* pWindowsName, ImVec2 con
 
 #if IM_CURRENT_GFX == IM_GFX_OPENGL3
     glfwMakeContextCurrent(g_AppData.pWindow);
-    glfwSwapInterval(1); // Enable vsync
+#ifndef __EMSCRIPTEN__
+    glfwSwapInterval(1); // Enable vsync (the browser's main loop already runs at the display's rate)
+#endif
 #elif IM_CURRENT_GFX == IM_GFX_CUSTOM
     // The application's backend owns its swap chain: tell it the framebuffer's new size.
     // (imgui_impl_glfw installs no framebuffer-size callback, so this chains nothing.)
@@ -182,7 +354,9 @@ IMPLATFORM_API bool ImPlatform_InitPlatform(void)
 #endif
 
 #ifdef __EMSCRIPTEN__
-    ImGui_ImplGlfw_InstallEmscriptenCallbacks(g_AppData.pWindow, "#canvas");
+    ImGui_ImplGlfw_InstallEmscriptenCallbacks(g_AppData.pWindow, "#canvas");   // The canvas follows the page's size.
+    if (result)
+        ImPlatform_Web_Install();
 #endif
 
     return result;
@@ -266,6 +440,13 @@ IMPLATFORM_API bool ImPlatform_PlatformEvents(void)
         glfwPollEvents();
     ImPlatform_Pacing_End(events);
     ImPlatform_Native_Pump();
+
+#ifdef __EMSCRIPTEN__
+    // After the release GLFW queued: the release clicks where the finger was, then nothing stays hovered.
+    if (g_WebFingerLifted && ImGui::GetCurrentContext())
+        ImGui::GetIO().AddMousePosEvent(-FLT_MAX, -FLT_MAX);
+    g_WebFingerLifted = false;
+#endif
 
 #if IMPLATFORM_APP_SUPPORT_CURSOR
     // The relative mode's motion: the disabled cursor's position moves without bound

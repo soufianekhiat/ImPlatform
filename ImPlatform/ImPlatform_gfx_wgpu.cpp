@@ -255,11 +255,18 @@ static void ImPlatform_WGPU_UncapturedErrorCallback(WGPUDevice const*, WGPUError
     fprintf(stderr, "WebGPU %s error: %.*s\n", ImGui_ImplWGPU_GetErrorTypeName(error_type), (int)message.length, message.data);
 }
 
+// A device lost while in use (not destroyed by us) is replaced on the web (ImPlatform_GfxCheck): Lost, then the new
+// adapter and device requested (Pending), then there (Ready), then in use again (None).
+enum ImPlatform_WGPU_Recovery { ImPlatform_WGPU_Recovery_None, ImPlatform_WGPU_Recovery_Lost, ImPlatform_WGPU_Recovery_Pending, ImPlatform_WGPU_Recovery_Ready };
+static ImPlatform_WGPU_Recovery g_Recovery = ImPlatform_WGPU_Recovery_None;
+
 static void ImPlatform_WGPU_DeviceLostCallback(WGPUDevice const*, WGPUDeviceLostReason reason, WGPUStringView message, void*, void*)
 {
-    if (reason == WGPUDeviceLostReason_Destroyed)
+    if (reason == WGPUDeviceLostReason_Destroyed || reason == WGPUDeviceLostReason_CallbackCancelled)
         return;
     fprintf(stderr, "WebGPU device lost (%s): %.*s\n", ImGui_ImplWGPU_GetDeviceLostReasonName(reason), (int)message.length, message.data);
+    if (reason == WGPUDeviceLostReason_Unknown)
+        g_Recovery = ImPlatform_WGPU_Recovery_Lost;
 }
 
 // Callbacks may only fire from wgpuInstanceWaitAny() on native, the browser resolves requests from its event loop.
@@ -290,36 +297,21 @@ static void ImPlatform_WGPU_WaitRequest(WGPUInstance instance, WGPUFuture future
 struct ImPlatform_WGPU_AdapterRequest { WGPUAdapter adapter; bool done; };
 struct ImPlatform_WGPU_DeviceRequest  { WGPUDevice device; bool done; };
 
-static WGPUAdapter ImPlatform_WGPU_RequestAdapter(WGPUInstance instance, WGPUSurface compatible_surface)
+static WGPUFuture ImPlatform_WGPU_StartRequestAdapter(WGPUInstance instance, WGPUSurface compatible_surface, WGPURequestAdapterCallback callback, void* userdata)
 {
-    ImPlatform_WGPU_AdapterRequest request = { nullptr, false };
-
     WGPURequestAdapterOptions adapter_options = {};
     adapter_options.compatibleSurface = compatible_surface;
     adapter_options.powerPreference = WGPUPowerPreference_HighPerformance;
 
     WGPURequestAdapterCallbackInfo callback_info = {};
     callback_info.mode = k_ImPlatform_WGPURequestCallbackMode;
-    callback_info.callback = [](WGPURequestAdapterStatus status, WGPUAdapter adapter, WGPUStringView message, void* userdata1, void*)
-    {
-        ImPlatform_WGPU_AdapterRequest* req = (ImPlatform_WGPU_AdapterRequest*)userdata1;
-        if (status == WGPURequestAdapterStatus_Success)
-            req->adapter = adapter;
-        else
-            fprintf(stderr, "WebGPU: Failed to get adapter: %.*s\n", (int)message.length, message.data);
-        req->done = true;
-    };
-    callback_info.userdata1 = &request;
-
-    WGPUFuture future = wgpuInstanceRequestAdapter(instance, &adapter_options, callback_info);
-    ImPlatform_WGPU_WaitRequest(instance, future, &request.done);
-    return request.adapter;
+    callback_info.callback = callback;
+    callback_info.userdata1 = userdata;
+    return wgpuInstanceRequestAdapter(instance, &adapter_options, callback_info);
 }
 
-static WGPUDevice ImPlatform_WGPU_RequestDevice(WGPUInstance instance, WGPUAdapter adapter)
+static WGPUFuture ImPlatform_WGPU_StartRequestDevice(WGPUAdapter adapter, WGPURequestDeviceCallback callback, void* userdata)
 {
-    ImPlatform_WGPU_DeviceRequest request = { nullptr, false };
-
     WGPUDeviceDescriptor device_desc = {};
     device_desc.label = WGPU_STR("ImPlatform Device");
     device_desc.uncapturedErrorCallbackInfo.callback = ImPlatform_WGPU_UncapturedErrorCallback;
@@ -328,18 +320,41 @@ static WGPUDevice ImPlatform_WGPU_RequestDevice(WGPUInstance instance, WGPUAdapt
 
     WGPURequestDeviceCallbackInfo callback_info = {};
     callback_info.mode = k_ImPlatform_WGPURequestCallbackMode;
-    callback_info.callback = [](WGPURequestDeviceStatus status, WGPUDevice device, WGPUStringView message, void* userdata1, void*)
-    {
-        ImPlatform_WGPU_DeviceRequest* req = (ImPlatform_WGPU_DeviceRequest*)userdata1;
-        if (status == WGPURequestDeviceStatus_Success)
-            req->device = device;
-        else
-            fprintf(stderr, "WebGPU: Failed to get device: %.*s\n", (int)message.length, message.data);
-        req->done = true;
-    };
-    callback_info.userdata1 = &request;
+    callback_info.callback = callback;
+    callback_info.userdata1 = userdata;
+    return wgpuAdapterRequestDevice(adapter, &device_desc, callback_info);
+}
 
-    WGPUFuture future = wgpuAdapterRequestDevice(adapter, &device_desc, callback_info);
+static WGPUAdapter ImPlatform_WGPU_RequestAdapter(WGPUInstance instance, WGPUSurface compatible_surface)
+{
+    ImPlatform_WGPU_AdapterRequest request = { nullptr, false };
+    WGPUFuture future = ImPlatform_WGPU_StartRequestAdapter(instance, compatible_surface,
+        [](WGPURequestAdapterStatus status, WGPUAdapter adapter, WGPUStringView message, void* userdata1, void*)
+        {
+            ImPlatform_WGPU_AdapterRequest* req = (ImPlatform_WGPU_AdapterRequest*)userdata1;
+            if (status == WGPURequestAdapterStatus_Success)
+                req->adapter = adapter;
+            else
+                fprintf(stderr, "WebGPU: Failed to get adapter: %.*s\n", (int)message.length, message.data);
+            req->done = true;
+        }, &request);
+    ImPlatform_WGPU_WaitRequest(instance, future, &request.done);
+    return request.adapter;
+}
+
+static WGPUDevice ImPlatform_WGPU_RequestDevice(WGPUInstance instance, WGPUAdapter adapter)
+{
+    ImPlatform_WGPU_DeviceRequest request = { nullptr, false };
+    WGPUFuture future = ImPlatform_WGPU_StartRequestDevice(adapter,
+        [](WGPURequestDeviceStatus status, WGPUDevice device, WGPUStringView message, void* userdata1, void*)
+        {
+            ImPlatform_WGPU_DeviceRequest* req = (ImPlatform_WGPU_DeviceRequest*)userdata1;
+            if (status == WGPURequestDeviceStatus_Success)
+                req->device = device;
+            else
+                fprintf(stderr, "WebGPU: Failed to get device: %.*s\n", (int)message.length, message.data);
+            req->done = true;
+        }, &request);
     ImPlatform_WGPU_WaitRequest(instance, future, &request.done);
     return request.device;
 }
@@ -619,10 +634,74 @@ IMPLATFORM_API bool ImPlatform_InitGfx(void)
     return true;
 }
 
+#ifdef __EMSCRIPTEN__
+// The browser lost the device (its GPU process restarted, a driver reset, a page long in the background): a new device
+// on the same canvas, and Dear ImGui's renderer on it (its textures are made again by Dear ImGui). What the application
+// made through ImPlatform (textures, shaders, programs) belonged to the old device and draws nothing: it is not released
+// here, the application's handles stay valid to destroy. The requests are not waited for (a wait inside a frame would
+// need Asyncify to resume the browser's main loop callback, which it cannot): they complete from the browser's event
+// loop and the frames are skipped meanwhile; a failure is tried again a second later.
+static double g_RecoveryRetryTime = 0.0;
+
+static void ImPlatform_WGPU_OnRecoveryDevice(WGPURequestDeviceStatus status, WGPUDevice device, WGPUStringView message, void*, void*)
+{
+    if (status == WGPURequestDeviceStatus_Success)
+    {
+        g_GfxData.device = device;
+        g_Recovery = ImPlatform_WGPU_Recovery_Ready;
+        return;
+    }
+    fprintf(stderr, "WebGPU: Failed to get device: %.*s\n", (int)message.length, message.data);
+    g_Recovery = ImPlatform_WGPU_Recovery_Lost;
+}
+
+static void ImPlatform_WGPU_OnRecoveryAdapter(WGPURequestAdapterStatus status, WGPUAdapter adapter, WGPUStringView message, void*, void*)
+{
+    if (status == WGPURequestAdapterStatus_Success)
+    {
+        g_GfxData.adapter = adapter;
+        ImPlatform_WGPU_StartRequestDevice(adapter, ImPlatform_WGPU_OnRecoveryDevice, nullptr);
+        return;
+    }
+    fprintf(stderr, "WebGPU: Failed to get adapter: %.*s\n", (int)message.length, message.data);
+    g_Recovery = ImPlatform_WGPU_Recovery_Lost;
+}
+
+// False while there is no device to draw with.
+static bool ImPlatform_WGPU_Recover()
+{
+    if (g_Recovery == ImPlatform_WGPU_Recovery_Lost && emscripten_get_now() >= g_RecoveryRetryTime)
+    {
+        if (ImGui::GetCurrentContext() && ImGui::GetIO().BackendRendererUserData)
+            ImGui_ImplWGPU_Shutdown();
+        ImPlatform_ShutdownGfxAPI();
+        if (g_GfxData.queue)   { wgpuQueueRelease(g_GfxData.queue);     g_GfxData.queue = nullptr; }
+        if (g_GfxData.device)  { wgpuDeviceRelease(g_GfxData.device);   g_GfxData.device = nullptr; }
+        if (g_GfxData.adapter) { wgpuAdapterRelease(g_GfxData.adapter); g_GfxData.adapter = nullptr; }
+        g_Recovery = ImPlatform_WGPU_Recovery_Pending;
+        g_RecoveryRetryTime = emscripten_get_now() + 1000.0;
+        ImPlatform_WGPU_StartRequestAdapter(g_GfxData.instance, g_GfxData.surface, ImPlatform_WGPU_OnRecoveryAdapter, nullptr);
+    }
+    if (g_Recovery == ImPlatform_WGPU_Recovery_Ready)
+    {
+        g_GfxData.queue = wgpuDeviceGetQueue(g_GfxData.device);
+        g_GfxData.uSurfaceWidth = g_GfxData.uSurfaceHeight = 0;     // Configured for the new device below.
+        g_SurfaceLost = false;
+        g_Recovery = ImPlatform_InitGfx() ? ImPlatform_WGPU_Recovery_None : ImPlatform_WGPU_Recovery_Lost;
+    }
+    return g_Recovery == ImPlatform_WGPU_Recovery_None;
+}
+#endif
+
 // ImPlatform API - GfxCheck
 // Handles surface resize and acquires the surface texture used for this frame.
 IMPLATFORM_API bool ImPlatform_GfxCheck(void)
 {
+#ifdef __EMSCRIPTEN__
+    if (g_Recovery != ImPlatform_WGPU_Recovery_None && !ImPlatform_WGPU_Recover())
+        return false;
+#endif
+
     // Release a texture acquired by a previous check which didn't reach presentation
     if (g_GfxData.surfaceTexture.texture)
     {

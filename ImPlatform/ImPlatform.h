@@ -1883,8 +1883,9 @@ IMPLATFORM_API double ImPlatform_GetPenClock(void);
 // The fingers on a touch screen and what they do together: pan, pinch, turn. Touches still reach ImGui as mouse events
 // (the first finger moves and clicks); this adds the other fingers and the gesture, computed the same way on every
 // platform from the finger positions. Implemented on Windows with every window library (pointer messages:
-// WM_POINTER*; SDL2 and SDL3: their finger events) and on SDL2 and SDL3 elsewhere, for the main window. Other
-// platforms report ImPlatform_SupportsTouch() == false.
+// WM_POINTER*; SDL2 and SDL3: their finger events), on SDL2 and SDL3 elsewhere, for the main window, and on the web
+// with GLFW (the canvas' touch events; the first finger's mouse events are tagged ImGuiMouseSource_TouchScreen and
+// leave no hover once it lifts). Other platforms report ImPlatform_SupportsTouch() == false.
 // A pinch on a trackpad comes as the gesture's zoom with finger_count 0 (Windows with Win32, GLFW or SDL2: a
 // precision touchpad, a wheel notch being a zoom of 2^(1/4); macOS: with every window library, and the two-finger turn
 // as its rotation; SDL 3.4 and later: its pinch events). The trackpad's two-finger pan is the mouse wheel ImGui
@@ -1953,7 +1954,9 @@ IMPLATFORM_API bool ImPlatform_GetClipboardImage(unsigned char* rgba, int width,
 
 // Get the current DPI scale factor for the application window.
 // Returns 1.0f at 96 DPI (100%), 1.25f at 120 DPI (125%), 1.5f at 144 DPI (150%), etc.
-// Works on all platforms: Win32, GLFW, SDL2, SDL3, Apple.
+// Works on all platforms: Win32, GLFW, SDL2, SDL3, Apple. On the web (GLFW, Emscripten) ImGui's units are CSS pixels
+// and the device pixel ratio is the framebuffer scale: the scale is 1.25 where the pointer is a finger (a phone, a
+// tablet: CSS media "pointer: coarse"), 1 elsewhere.
 IMPLATFORM_API float ImPlatform_GetDpiScale(void);
 
 // Get a pixel size for a given number of Em lines.
@@ -2608,7 +2611,7 @@ void ImPlatform_Touch_Rotate(float degrees)
 IMPLATFORM_API bool ImPlatform_SupportsTouch(void)
 {
 #if IM_CURRENT_PLATFORM == IM_PLATFORM_WIN32 || IM_CURRENT_PLATFORM == IM_PLATFORM_SDL2 || IM_CURRENT_PLATFORM == IM_PLATFORM_SDL3 \
-    || (defined(_WIN32) && IM_CURRENT_PLATFORM == IM_PLATFORM_GLFW)
+    || ((defined(_WIN32) || defined(__EMSCRIPTEN__)) && IM_CURRENT_PLATFORM == IM_PLATFORM_GLFW)
     return true;
 #else
     return false;

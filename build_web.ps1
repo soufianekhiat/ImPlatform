@@ -86,7 +86,7 @@ $ARGS = @(
     "-sASSERTIONS=1"
     "-sNO_FILESYSTEM=1"
     "-sASYNCIFY"
-    "--shell-file", "$IMGUI/examples/libs/emscripten/shell_minimal.html"
+    "--shell-file", "$ROOT/ImPlatform/ImPlatform_web_shell.html"
 )
 
 Write-Host "Building ImPlatform Demo for Emscripten (GLFW + WebGPU)..." -ForegroundColor Cyan
