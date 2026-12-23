@@ -576,11 +576,14 @@ static void DestroyBufferUpdateTest()
 // several times: each draw keeps the content it was recorded with, and the frames in flight keep theirs. The upper right
 // is red, moved there by the vertex constants, the lower right white tinted blue by the fragment constants and halved by
 // the texture. Three white quads must not show: one behind (depth test), one facing away (culling) and one nearer than
-// z = 0 (clipped). Exit code as above.
+// z = 0 (clipped). Where there are shader parts, a program of theirs draws a yellow quad in pixels, in the lower left, its
+// projection given as the vertex constants. Exit code as above.
 static ImTextureID g_MeshStreamTarget = 0;
 static ImTextureID g_MeshStreamTexture = 0;
 static ImPlatform_ShaderProgram g_MeshStreamProgram = nullptr;
 static ImPlatform_Shader g_MeshStreamShaders[ 2 ] = {};
+static ImPlatform_ShaderProgram g_MeshPartsProgram = nullptr;
+static ImPlatform_Shader g_MeshPartsShaders[ 2 ] = {};
 #if IMPLATFORM_GFX_SUPPORT_DEPTH_DRAW && IMPLATFORM_GFX_SUPPORT_VERTEX_BUFFERS
 static ImPlatform_VertexBuffer g_MeshStreamDynamic = nullptr;
 static ImPlatform_IndexBuffer g_MeshStreamIB = nullptr;
@@ -629,6 +632,17 @@ static int RunMeshStreamFrame()
 		if ( !g_MeshStreamProgram || !g_MeshStreamTexture || !g_MeshStreamIB || !g_MeshStreamDynamic || !g_MeshStreamTarget
 			 || !ImPlatform_CreateVertexInputLayout( g_MeshStreamDynamic, g_MeshStreamProgram ) )
 			return 1;
+#if IMPLATFORM_GFX_SUPPORT_SHADER_PARTS
+		ImPlatform_ShaderParts parts = {};
+		parts.vertex_inputs = "float3 pos : POSITION; float4 col : COLOR0;";
+		parts.vs_body = "position = IMP_MUL(ProjMtx, float4(in_pos, 1.0));\nv.col = in_col;\nv.uv = float2(0.5, 0.5);\n";
+		g_MeshPartsShaders[ 0 ] = ImPlatform_CreateShaderFromParts( &parts, ImPlatform_ShaderStage_Vertex );
+		g_MeshPartsShaders[ 1 ] = ImPlatform_CreateShaderFromParts( &parts, ImPlatform_ShaderStage_Fragment );
+		if ( g_MeshPartsShaders[ 0 ] && g_MeshPartsShaders[ 1 ] )
+			g_MeshPartsProgram = ImPlatform_CreateShaderProgram( g_MeshPartsShaders[ 0 ], g_MeshPartsShaders[ 1 ] );
+		if ( !g_MeshPartsProgram )
+			return 1;
+#endif
 	}
 	vb.usage = ImPlatform_BufferUsage_Stream;
 	ImPlatform_VertexBuffer stream = ImPlatform_CreateVertexBuffer( v, &vb );
@@ -665,6 +679,17 @@ static int RunMeshStreamFrame()
 		draw( still, white );
 		FillMeshStreamQuad( v, -1, -1, 1, 1, -0.5f, 1, 1, 1 );		// Nearer than the near plane
 		draw( still, white );
+		if ( g_MeshPartsProgram )
+		{
+			static const float pixels_to_clip[ 16 ] = { 2 / 64.0f, 0, 0, 0,   0, -2 / 64.0f, 0, 0,   0, 0, 1, 0,   -1, 1, 0, 1 };	// By columns
+			mesh.program = g_MeshPartsProgram;
+			mesh.vs_constants_size = sizeof( pixels_to_clip );
+			mesh.cull_back = false;
+			FillMeshStreamQuad( v, 4, 44, 28, 60, 0.25f, 1, 1, 0 );
+			ok = ImPlatform_CreateVertexInputLayout( g_MeshStreamDynamic, g_MeshPartsProgram ) && ok;
+			draw( pixels_to_clip, nullptr );
+			ok = ImPlatform_CreateVertexInputLayout( g_MeshStreamDynamic, g_MeshStreamProgram ) && ok;
+		}
 		ImPlatform_EndRenderToTexture();
 	}
 	if ( stream )
@@ -683,8 +708,8 @@ static int CheckMeshStreamTest()
 		printf( "SKIP: no readback of the render texture\n" );
 		return 2;
 	}
-	const RenderPassProbe probes[] = { { 16, 32, { 0, 255, 0, 255 } }, { 48, 16, { 255, 0, 0, 255 } }, { 48, 48, { 0, 0, 128, 255 } } };
-	const int bad = CheckRenderPassProbes( "mesh stream", px, 64, probes, 3, 4 );
+	const RenderPassProbe probes[] = { { 16, 32, { 0, 255, 0, 255 } }, { 48, 16, { 255, 0, 0, 255 } }, { 48, 48, { 0, 0, 128, 255 } }, { 16, 52, { 255, 255, 0, 255 } } };
+	const int bad = CheckRenderPassProbes( "mesh stream", px, 64, probes, g_MeshPartsProgram ? 4 : 3, 4 );
 	if ( !bad )
 		printf( "PASS\n" );
 	return bad ? 1 : 0;
@@ -694,9 +719,15 @@ static void DestroyMeshStreamTest()
 {
 	if ( g_MeshStreamProgram )
 		ImPlatform_DestroyShaderProgram( g_MeshStreamProgram );
-	for ( ImPlatform_Shader shader : g_MeshStreamShaders )
-		if ( shader )
-			ImPlatform_DestroyShader( shader );
+	if ( g_MeshPartsProgram )
+		ImPlatform_DestroyShaderProgram( g_MeshPartsProgram );
+	for ( int i = 0; i < 2; ++i )
+	{
+		if ( g_MeshStreamShaders[ i ] )
+			ImPlatform_DestroyShader( g_MeshStreamShaders[ i ] );
+		if ( g_MeshPartsShaders[ i ] )
+			ImPlatform_DestroyShader( g_MeshPartsShaders[ i ] );
+	}
 #if IMPLATFORM_GFX_SUPPORT_DEPTH_DRAW && IMPLATFORM_GFX_SUPPORT_VERTEX_BUFFERS
 	if ( g_MeshStreamDynamic )
 		ImPlatform_DestroyVertexBuffer( g_MeshStreamDynamic );

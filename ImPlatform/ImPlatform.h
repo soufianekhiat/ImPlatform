@@ -1485,7 +1485,7 @@ IMPLATFORM_API size_t ImPlatform_GfxDebugGpuTimings(ImPlatform_GpuTiming* out, s
 // Shaders use HLSL's clip space on every backend: y up, z from 0 (near) to w (far).
 // Constants: at most 256 bytes per stage on Vulkan and 4080 on Metal. On OpenGL a cbuffer that both stages declare under
 // one name holds vs_constants.
-// Textures: at most 9 on Vulkan and 16 elsewhere. On OpenGL those past the first need their sampler named once with
+// Textures: at most 4 on DirectX 12, 9 on Vulkan and 16 elsewhere. On OpenGL those past the first need their sampler named once with
 // ImPlatform_SetShaderTexture(program, name, slot, texture).
 
 IMPLATFORM_API bool ImPlatform_SupportsDepthDraw(void);

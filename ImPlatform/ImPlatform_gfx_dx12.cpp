@@ -3323,9 +3323,9 @@ IMPLATFORM_API bool ImPlatform_DrawMesh(const ImPlatform_DrawMeshDesc* desc)
     ImP12_Upload vcb = {}, pcb = {};
     if (!ImP12_Alloc((std::max)(256u, (desc->vs_constants_size + 255u) & ~255u), 256, &vcb) || !ImP12_Alloc((std::max)(256u, (desc->ps_constants_size + 255u) & ~255u), 256, &pcb))
         return false;
-    if (desc->vs_constants_size)
+    if (desc->vs_constants)
         memcpy(vcb.cpu, desc->vs_constants, desc->vs_constants_size);
-    if (desc->ps_constants_size)
+    if (desc->ps_constants)
         memcpy(pcb.cpu, desc->ps_constants, desc->ps_constants_size);
     D3D12_CPU_DESCRIPTOR_HANDLE srvs[4] = { g_P12.null_srv, g_P12.null_srv, g_P12.null_srv, g_P12.null_srv };
     for (unsigned i = 0; i < desc->texture_count; i++)
