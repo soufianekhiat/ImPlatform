@@ -271,7 +271,7 @@
     #endif
     // ImPlatform_CreateRenderTextureWithDepth, ImPlatform_DrawMesh
     #ifndef IMPLATFORM_GFX_SUPPORT_DEPTH_DRAW
-        #define IMPLATFORM_GFX_SUPPORT_DEPTH_DRAW IMPLATFORM_GFX_IN(IM_GFX_DIRECTX11 | IM_GFX_DIRECTX12)
+        #define IMPLATFORM_GFX_SUPPORT_DEPTH_DRAW IMPLATFORM_GFX_IN(IM_GFX_DIRECTX10 | IM_GFX_DIRECTX11 | IM_GFX_DIRECTX12 | IM_GFX_OPENGL3 | IM_GFX_VULKAN | IM_GFX_METAL)
     #endif
     // Device loss, recreation, adapter name and testing aids: ImPlatform_GfxDeviceLost ... ImPlatform_GfxDebugGpuTimings
     #ifndef IMPLATFORM_GFX_SUPPORT_DEVICE_CONTROL
@@ -1478,10 +1478,15 @@ IMPLATFORM_API size_t ImPlatform_GfxDebugGpuTimings(ImPlatform_GpuTiming* out, s
 #endif // IMPLATFORM_GFX_SUPPORT_DEVICE_CONTROL
 
 // ============================================================================
-// Depth-tested immediate drawing (IMPLATFORM_GFX_SUPPORT_DEPTH_DRAW: DirectX 11 and DirectX 12)
+// Depth-tested immediate drawing (IMPLATFORM_GFX_SUPPORT_DEPTH_DRAW: DirectX 10 to 12, OpenGL 3, Vulkan and Metal)
 // ============================================================================
 // Meshes drawn into a render texture with a depth buffer, outside the ImGui render callbacks (e.g. a 3D viewport
 // rendered before ImGui::Render and shown with ImGui::Image).
+// Shaders use HLSL's clip space on every backend: y up, z from 0 (near) to w (far).
+// Constants: at most 256 bytes per stage on Vulkan and 4080 on Metal. On OpenGL a cbuffer that both stages declare under
+// one name holds vs_constants.
+// Textures: at most 9 on Vulkan and 16 elsewhere. On OpenGL those past the first need their sampler named once with
+// ImPlatform_SetShaderTexture(program, name, slot, texture).
 
 IMPLATFORM_API bool ImPlatform_SupportsDepthDraw(void);
 

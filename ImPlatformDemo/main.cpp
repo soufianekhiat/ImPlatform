@@ -253,16 +253,19 @@ static int CheckRenderPassTest()
 #if (IM_CURRENT_GFX == IM_GFX_VULKAN)
 #include "shaders/arrow_sdf.spv.h"
 #include "shaders/gradient.spv.h"
+#include "shaders/mesh.spv.h"
 #include "shaders/volume_test.spv.h"
 #define DEMO_SHADER_ARGS( name ) ImPlatform_ShaderFormat_SPIRV, name##_vs_spv, sizeof( name##_vs_spv ), name##_ps_spv, sizeof( name##_ps_spv ), "main", "main"
 #elif (IM_CURRENT_GFX == IM_GFX_OPENGL3)
 #include "shaders/arrow_sdf.glsl.h"
 #include "shaders/gradient.glsl.h"
+#include "shaders/mesh.glsl.h"
 #include "shaders/volume_test.glsl.h"
 #define DEMO_SHADER_ARGS( name ) ImPlatform_ShaderFormat_GLSL, name##_vs_glsl, 0, name##_ps_glsl, 0, "main", "main"
 #elif (IM_CURRENT_GFX == IM_GFX_DIRECTX9) || (IM_CURRENT_GFX == IM_GFX_DIRECTX10) || (IM_CURRENT_GFX == IM_GFX_DIRECTX11) || (IM_CURRENT_GFX == IM_GFX_DIRECTX12)
 #include "shaders/arrow_sdf.hlsl.h"
 #include "shaders/gradient.hlsl.h"
+#include "shaders/mesh.hlsl.h"
 #include "shaders/volume_test.hlsl.h"
 #define DEMO_SHADER_ARGS( name ) ImPlatform_ShaderFormat_HLSL, name##_hlsl, 0, name##_hlsl, 0, "vs_main", "ps_main"
 #elif (IM_CURRENT_GFX == IM_GFX_WGPU)
@@ -273,6 +276,7 @@ static int CheckRenderPassTest()
 #elif (IM_CURRENT_GFX == IM_GFX_METAL)
 #include "shaders/arrow_sdf.metal.h"
 #include "shaders/gradient.metal.h"
+#include "shaders/mesh.metal.h"
 #include "shaders/volume_test.metal.h"
 #define DEMO_SHADER_ARGS( name ) ImPlatform_ShaderFormat_MSL, name##_vs_metal, 0, name##_ps_metal, 0, "vs_main", "ps_main"
 #else
@@ -567,22 +571,26 @@ static void DestroyBufferUpdateTest()
 #endif
 }
 
-// --mesh-stream-test (DirectX 11 and 12, the backends with ImPlatform_DrawMesh): three frames in a row, into a render
-// texture with depth, a Stream vertex buffer is created, drawn (left half, green) and destroyed, then a Dynamic one is
-// written and drawn twice (upper right red, lower right blue): each draw keeps the content it was recorded with, and
-// the frames in flight keep theirs. Exit code as above.
+// --mesh-stream-test (the backends with ImPlatform_DrawMesh): three frames in a row, into a render texture with depth, a
+// Stream vertex buffer is created, drawn (left half, green) and destroyed, then a Dynamic one is written and drawn
+// several times: each draw keeps the content it was recorded with, and the frames in flight keep theirs. The upper right
+// is red, moved there by the vertex constants, the lower right white tinted blue by the fragment constants and halved by
+// the texture. Three white quads must not show: one behind (depth test), one facing away (culling) and one nearer than
+// z = 0 (clipped). Exit code as above.
 static ImTextureID g_MeshStreamTarget = 0;
+static ImTextureID g_MeshStreamTexture = 0;
 static ImPlatform_ShaderProgram g_MeshStreamProgram = nullptr;
 static ImPlatform_Shader g_MeshStreamShaders[ 2 ] = {};
 #if IMPLATFORM_GFX_SUPPORT_DEPTH_DRAW && IMPLATFORM_GFX_SUPPORT_VERTEX_BUFFERS
 static ImPlatform_VertexBuffer g_MeshStreamDynamic = nullptr;
 static ImPlatform_IndexBuffer g_MeshStreamIB = nullptr;
-struct MeshStreamVertex { float pos[ 2 ]; float col[ 4 ]; };
-static void FillMeshStreamQuad( MeshStreamVertex v[ 4 ], float x0, float y0, float x1, float y1, float r, float g, float b )
+struct MeshStreamVertex { float pos[ 3 ]; float col[ 4 ]; };
+// Counterclockwise with x0 < x1 and y0 < y1 (y up)
+static void FillMeshStreamQuad( MeshStreamVertex v[ 4 ], float x0, float y0, float x1, float y1, float z, float r, float g, float b )
 {
 	const float xs[ 4 ] = { x0, x1, x1, x0 }, ys[ 4 ] = { y0, y0, y1, y1 };
 	for ( int i = 0; i < 4; ++i )
-		v[ i ] = { { xs[ i ], ys[ i ] }, { r, g, b, 1 } };
+		v[ i ] = { { xs[ i ], ys[ i ], z }, { r, g, b, 1 } };
 }
 #endif
 
@@ -590,16 +598,12 @@ static void FillMeshStreamQuad( MeshStreamVertex v[ 4 ], float x0, float y0, flo
 static int RunMeshStreamFrame()
 {
 #if IMPLATFORM_GFX_SUPPORT_DEPTH_DRAW && IMPLATFORM_GFX_SUPPORT_VERTEX_BUFFERS
-	// Positions are clip space
-	static const char* hlsl =
-		"struct VS_INPUT { float2 pos : POSITION; float4 col : COLOR0; };\n"
-		"struct PS_INPUT { float4 pos : SV_POSITION; float4 col : COLOR0; };\n"
-		"PS_INPUT vs_main(VS_INPUT input) { PS_INPUT output; output.pos = float4(input.pos, 0.5, 1.0); output.col = input.col; return output; }\n"
-		"float4 ps_main(PS_INPUT input) : SV_Target { return input.col; }\n";
+	if ( !ImPlatform_SupportsDepthDraw() )
+		return 2;
 	static const ImPlatform_VertexAttribute attributes[ 2 ] = {
-		{ ImPlatform_VertexFormat_Float2, 0, "POSITION" }, { ImPlatform_VertexFormat_Float4, 8, "COLOR" } };
+		{ ImPlatform_VertexFormat_Float3, 0, "POSITION" }, { ImPlatform_VertexFormat_Float4, 12, "COLOR" } };
 	MeshStreamVertex v[ 4 ];
-	FillMeshStreamQuad( v, -1, -1, 0, 1, 0, 1, 0 );
+	FillMeshStreamQuad( v, -1, -1, 0, 1, 0.5f, 0, 1, 0 );
 	ImPlatform_VertexBufferDesc vb = {};
 	vb.vertex_count = 4;
 	vb.vertex_stride = sizeof( MeshStreamVertex );
@@ -607,12 +611,10 @@ static int RunMeshStreamFrame()
 	vb.attribute_count = 2;
 	if ( !g_MeshStreamTarget )
 	{
-		const ImPlatform_ShaderDesc vs = DemoShaderDesc( ImPlatform_ShaderStage_Vertex, ImPlatform_ShaderFormat_HLSL, hlsl, 0, "vs_main" );
-		const ImPlatform_ShaderDesc ps = DemoShaderDesc( ImPlatform_ShaderStage_Fragment, ImPlatform_ShaderFormat_HLSL, hlsl, 0, "ps_main" );
-		g_MeshStreamShaders[ 0 ] = ImPlatform_CreateShader( &vs );
-		g_MeshStreamShaders[ 1 ] = ImPlatform_CreateShader( &ps );
-		if ( g_MeshStreamShaders[ 0 ] && g_MeshStreamShaders[ 1 ] )
-			g_MeshStreamProgram = ImPlatform_CreateShaderProgram( g_MeshStreamShaders[ 0 ], g_MeshStreamShaders[ 1 ] );
+		g_MeshStreamProgram = DEMO_SHADER_PROGRAM( mesh, g_MeshStreamShaders );
+		const unsigned int half_blue = 0xFF80FFFF;
+		const ImPlatform_TextureDesc texture = ImPlatform_TextureDesc_Default( 1, 1 );
+		g_MeshStreamTexture = ImPlatform_CreateTexture( &half_blue, &texture );
 		const unsigned short indices[ 6 ] = { 0, 1, 2, 0, 2, 3 };
 		ImPlatform_IndexBufferDesc ib = {};
 		ib.index_count = 6;
@@ -621,11 +623,12 @@ static int RunMeshStreamFrame()
 		g_MeshStreamIB = ImPlatform_CreateIndexBuffer( indices, &ib );
 		vb.usage = ImPlatform_BufferUsage_Dynamic;
 		g_MeshStreamDynamic = ImPlatform_CreateVertexBuffer( v, &vb );
-		const ImPlatform_TextureDesc desc = ImPlatform_TextureDesc_Default( 64, 64 );
+		ImPlatform_TextureDesc desc = ImPlatform_TextureDesc_Default( 64, 64 );
+		desc.format = ImPlatform_GetRenderPassFormat();		// The channel order CheckRenderPassProbes reads
 		g_MeshStreamTarget = ImPlatform_CreateRenderTextureWithDepth( &desc );
-		if ( !g_MeshStreamProgram || !g_MeshStreamIB || !g_MeshStreamDynamic || !g_MeshStreamTarget
+		if ( !g_MeshStreamProgram || !g_MeshStreamTexture || !g_MeshStreamIB || !g_MeshStreamDynamic || !g_MeshStreamTarget
 			 || !ImPlatform_CreateVertexInputLayout( g_MeshStreamDynamic, g_MeshStreamProgram ) )
-			return 2;
+			return 1;
 	}
 	vb.usage = ImPlatform_BufferUsage_Stream;
 	ImPlatform_VertexBuffer stream = ImPlatform_CreateVertexBuffer( v, &vb );
@@ -636,13 +639,32 @@ static int RunMeshStreamFrame()
 		mesh.program = g_MeshStreamProgram;
 		mesh.indices = g_MeshStreamIB;
 		mesh.index_count = 6;
+		const float still[ 4 ] = {}, right[ 4 ] = { 1, 0, 0, 0 }, white[ 4 ] = { 1, 1, 1, 1 }, blue[ 4 ] = { 0, 0, 1, 1 };
+		mesh.vs_constants = still;
+		mesh.vs_constants_size = sizeof( still );
+		mesh.ps_constants = white;
+		mesh.ps_constants_size = sizeof( white );
+		mesh.textures = &g_MeshStreamTexture;
+		mesh.texture_count = 1;
+		mesh.depth_test = mesh.depth_write = mesh.cull_back = true;
 		mesh.vertices = stream;
 		ok = ImPlatform_DrawMesh( &mesh );
 		mesh.vertices = g_MeshStreamDynamic;
-		FillMeshStreamQuad( v, 0, 0, 1, 1, 1, 0, 0 );
-		ok = ImPlatform_UpdateVertexBuffer( g_MeshStreamDynamic, v, 0, 4 ) && ImPlatform_DrawMesh( &mesh ) && ok;
-		FillMeshStreamQuad( v, 0, -1, 1, 0, 0, 0, 1 );
-		ok = ImPlatform_UpdateVertexBuffer( g_MeshStreamDynamic, v, 0, 4 ) && ImPlatform_DrawMesh( &mesh ) && ok;
+		const auto draw = [ & ]( const float* offset, const float* tint ) {
+			mesh.vs_constants = offset;
+			mesh.ps_constants = tint;
+			ok = ImPlatform_UpdateVertexBuffer( g_MeshStreamDynamic, v, 0, 4 ) && ImPlatform_DrawMesh( &mesh ) && ok;
+		};
+		FillMeshStreamQuad( v, -1, 0, 0, 1, 0.5f, 1, 0, 0 );
+		draw( right, white );
+		FillMeshStreamQuad( v, 0, -1, 1, 0, 0.5f, 1, 1, 1 );
+		draw( still, blue );
+		FillMeshStreamQuad( v, -1, -1, 1, 1, 0.75f, 1, 1, 1 );		// Behind
+		draw( still, white );
+		FillMeshStreamQuad( v, 1, -1, -1, 1, 0.25f, 1, 1, 1 );		// Facing away
+		draw( still, white );
+		FillMeshStreamQuad( v, -1, -1, 1, 1, -0.5f, 1, 1, 1 );		// Nearer than the near plane
+		draw( still, white );
 		ImPlatform_EndRenderToTexture();
 	}
 	if ( stream )
@@ -661,7 +683,7 @@ static int CheckMeshStreamTest()
 		printf( "SKIP: no readback of the render texture\n" );
 		return 2;
 	}
-	const RenderPassProbe probes[] = { { 16, 32, { 0, 255, 0, 255 } }, { 48, 16, { 255, 0, 0, 255 } }, { 48, 48, { 0, 0, 255, 255 } } };
+	const RenderPassProbe probes[] = { { 16, 32, { 0, 255, 0, 255 } }, { 48, 16, { 255, 0, 0, 255 } }, { 48, 48, { 0, 0, 128, 255 } } };
 	const int bad = CheckRenderPassProbes( "mesh stream", px, 64, probes, 3, 4 );
 	if ( !bad )
 		printf( "PASS\n" );
@@ -681,8 +703,10 @@ static void DestroyMeshStreamTest()
 	if ( g_MeshStreamIB )
 		ImPlatform_DestroyIndexBuffer( g_MeshStreamIB );
 #endif
-	if ( g_MeshStreamTarget )
-		ImPlatform_DestroyTexture( g_MeshStreamTarget );
+	const ImTextureID textures[ 2 ] = { g_MeshStreamTarget, g_MeshStreamTexture };
+	for ( ImTextureID texture : textures )
+		if ( texture )
+			ImPlatform_DestroyTexture( texture );
 }
 
 // --shader-parts-test: a shader written once as parts (ImPlatform_CreateShaderFromParts) drawn into a render pass and

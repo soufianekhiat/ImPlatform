@@ -251,8 +251,9 @@ Changes since 0.5.0 (the `main` branch).
   and 12, with pooled, persistently mapped readback buffers.
 - **Compute**: `ImPlatform_SupportsCompute()`, `ImPlatform_CreateStorageTexture()`, `ImPlatform_DispatchCompute()`
   (DirectX 11, 12, Vulkan, OpenGL 4.3+ checked at run time).
-- **Depth-tested drawing** (DirectX 11, 12): `ImPlatform_SupportsDepthDraw()`,
-  `ImPlatform_CreateRenderTextureWithDepth()`, `ImPlatform_DrawMesh()` with depth, blend and cull states.
+- **Depth-tested drawing** (DirectX 10, 11, 12, OpenGL 3, Vulkan, Metal): `ImPlatform_SupportsDepthDraw()`,
+  `ImPlatform_CreateRenderTextureWithDepth()`, `ImPlatform_DrawMesh()` with depth, blend and cull states, in HLSL's
+  clip space on every backend.
 - **Device control** (DirectX 11, 12): `ImPlatform_GfxDeviceLost()`, `ImPlatform_GfxDeviceReady()`,
   `ImPlatform_GfxRecreateDevice()`, `ImPlatform_GfxAdapterName()`, and testing aids
   (`ImPlatform_GfxDebugRemoveDevice()`, `GfxDebugSetMemoryLimit()`, `GfxDebugFailTextureStep()`,

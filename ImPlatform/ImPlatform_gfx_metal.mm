@@ -40,6 +40,17 @@ static void* g_MetalBinaryArchive = nullptr; // id<MTLBinaryArchive>
 // Saved state for Begin/EndRenderToTexture
 static id<MTLCommandBuffer>        g_RTCommandBuffer  = nil;
 static id<MTLRenderCommandEncoder> g_RTRenderEncoder  = nil;
+static MTLPixelFormat              g_RTFormat         = MTLPixelFormatInvalid;
+static bool                        g_RTHasDepth       = false;
+
+// Depth buffers of ImPlatform_CreateRenderTextureWithDepth
+struct ImPlatform_DepthTexture_Metal
+{
+    ImTextureID color;
+    void*       depth;      // id<MTLTexture> (retained)
+};
+static ImVector<ImPlatform_DepthTexture_Metal> g_MetalDepthTextures;
+static void* g_MetalDepthStates[2][2] = {};     // [test][write]: id<MTLDepthStencilState> of ImPlatform_DrawMesh, made on first use
 
 // Sampler override state - [filter][wrap]: filter 0=Nearest 1=Linear, wrap 0=Clamp 1=Wrap 2=Mirror
 static void* g_MetalSamplers[2][3]  = {};  // id<MTLSamplerState>
@@ -550,6 +561,8 @@ IMPLATFORM_API void ImPlatform_ShutdownWindow(void)
     for (int f = 0; f < 2; ++f)
     for (int w = 0; w < 3; ++w)
         if (g_MetalSamplers[f][w]) { CFRelease(g_MetalSamplers[f][w]); g_MetalSamplers[f][w] = nullptr; }
+    for (int i = 0; i < 4; ++i)
+        if (void*& state = g_MetalDepthStates[i / 2][i % 2]) { CFRelease(state); state = nullptr; }
 
     ImGui_ImplMetal_Shutdown();
     ImPlatform_Gfx_CleanupDevice_Metal(&g_GfxData);
@@ -868,6 +881,17 @@ IMPLATFORM_API bool ImPlatform_BeginRenderToTexture(ImTextureID texture)
         passDesc.colorAttachments[0].loadAction  = MTLLoadActionClear;
         passDesc.colorAttachments[0].storeAction = MTLStoreActionStore;
         passDesc.colorAttachments[0].clearColor  = MTLClearColorMake(0.0, 0.0, 0.0, 0.0);
+        g_RTFormat = mtlTexture.pixelFormat;
+        g_RTHasDepth = false;
+        for (const ImPlatform_DepthTexture_Metal& d : g_MetalDepthTextures)
+            if (d.color == texture)
+            {
+                passDesc.depthAttachment.texture     = (__bridge id<MTLTexture>)d.depth;
+                passDesc.depthAttachment.loadAction  = MTLLoadActionClear;
+                passDesc.depthAttachment.storeAction = MTLStoreActionDontCare;
+                passDesc.depthAttachment.clearDepth  = 1.0;
+                g_RTHasDepth = true;
+            }
 
         g_RTRenderEncoder = [g_RTCommandBuffer renderCommandEncoderWithDescriptor:passDesc];
         if (!g_RTRenderEncoder)
@@ -938,6 +962,12 @@ IMPLATFORM_API void ImPlatform_DestroyTexture(ImTextureID texture_id)
 {
     if (!texture_id)
         return;
+    for (int i = g_MetalDepthTextures.Size - 1; i >= 0; i--)
+        if (g_MetalDepthTextures[i].color == texture_id)
+        {
+            CFRelease(g_MetalDepthTextures[i].depth);
+            g_MetalDepthTextures.erase(g_MetalDepthTextures.Data + i);
+        }
 
     @autoreleasepool {
         // Release the bridged texture
@@ -976,7 +1006,8 @@ struct ImPlatform_ShaderProgramData_Metal
     size_t uniformDataSize;
     bool uniformDataDirty;
     void* textures[9];          // ImPlatform_SetShaderTexture: id<MTLTexture> of t1..t8 (retained; slot 0 unused)
-    struct { ImGuiID layout; void* pipeline; } layoutPipelines[8];  // ImPlatform_DrawIndexed: id<MTLRenderPipelineState> per layout
+    // ImPlatform_DrawIndexed, ImPlatform_DrawMesh: id<MTLRenderPipelineState> per layout, blending and target
+    struct { ImGuiID layout; unsigned int blend; MTLPixelFormat format; bool depth; void* pipeline; } layoutPipelines[16];
     int layoutPipelineCount;
     void* mtlVertexDescriptor;  // MTLVertexDescriptor of ImDrawVert for this program (retained); NULL with its own layout
     unsigned int blend;         // ImPlatform_BlendKey the pipelines are built with; 0: Dear ImGui's blending
@@ -1067,7 +1098,8 @@ IMPLATFORM_API void ImPlatform_DestroyShader(ImPlatform_Shader shader)
 }
 
 static id<MTLRenderPipelineState> ImPlatform_Metal_CreatePipeline(id<MTLFunction> vertexFunction, id<MTLFunction> fragmentFunction,
-                                                                  MTLVertexDescriptor* vertexDescriptor, unsigned int blend);
+                                                                  MTLVertexDescriptor* vertexDescriptor, unsigned int blend,
+                                                                  MTLPixelFormat format = MTLPixelFormatBGRA8Unorm, bool depth = false);
 
 IMPLATFORM_API ImPlatform_ShaderProgram ImPlatform_CreateShaderProgram(ImPlatform_Shader vertex_shader, ImPlatform_Shader fragment_shader)
 {
@@ -1147,10 +1179,11 @@ IMPLATFORM_API ImPlatform_ShaderProgram ImPlatform_CreateShaderProgram(ImPlatfor
     }
 }
 
-// The pipeline of a program for a vertex layout: the program's blending (ImPlatform_BlendKey; Dear ImGui's for 0) and
-// Dear ImGui's target format, through the binary archive.
+// The pipeline of a program for a vertex layout: a blending (ImPlatform_BlendKey; Dear ImGui's for 0) and a target (its
+// format, Dear ImGui's by default, and whether it has a depth buffer), through the binary archive.
 static id<MTLRenderPipelineState> ImPlatform_Metal_CreatePipeline(id<MTLFunction> vertexFunction, id<MTLFunction> fragmentFunction,
-                                                                  MTLVertexDescriptor* vertexDescriptor, unsigned int blend)
+                                                                  MTLVertexDescriptor* vertexDescriptor, unsigned int blend,
+                                                                  MTLPixelFormat format, bool depth)
 {
     @autoreleasepool {
         static const MTLBlendFactor factors[] = { MTLBlendFactorZero, MTLBlendFactorOne, MTLBlendFactorSourceColor,
@@ -1166,7 +1199,9 @@ static id<MTLRenderPipelineState> ImPlatform_Metal_CreatePipeline(id<MTLFunction
         pipelineDescriptor.vertexFunction = vertexFunction;
         pipelineDescriptor.fragmentFunction = fragmentFunction;
         pipelineDescriptor.vertexDescriptor = vertexDescriptor;
-        pipelineDescriptor.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
+        pipelineDescriptor.colorAttachments[0].pixelFormat = format;
+        if (depth)
+            pipelineDescriptor.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float;
         pipelineDescriptor.colorAttachments[0].blendingEnabled = b.enable ? YES : NO;
         pipelineDescriptor.colorAttachments[0].rgbBlendOperation = ops[b.op_color];
         pipelineDescriptor.colorAttachments[0].alphaBlendOperation = ops[b.op_alpha];
@@ -1949,11 +1984,15 @@ IMPLATFORM_API bool ImPlatform_CreateVertexInputLayout(ImPlatform_VertexBuffer v
 }
 
 // The program's pipeline for a vertex buffer's layout: attribute i at location i, the vertices at buffer 0.
-static id<MTLRenderPipelineState> ImPlatform_Metal_LayoutPipeline(ImPlatform_ShaderProgramData_Metal* program, ImPlatform_BufferData_Metal* vb)
+static id<MTLRenderPipelineState> ImPlatform_Metal_LayoutPipeline(ImPlatform_ShaderProgramData_Metal* program, ImPlatform_BufferData_Metal* vb,
+                                                                  unsigned int blend, MTLPixelFormat target, bool depth)
 {
     for (int i = 0; i < program->layoutPipelineCount; i++)
-        if (program->layoutPipelines[i].layout == vb->layout)
-            return (__bridge id<MTLRenderPipelineState>)program->layoutPipelines[i].pipeline;
+    {
+        const auto& p = program->layoutPipelines[i];
+        if (p.layout == vb->layout && p.blend == blend && p.format == target && p.depth == depth)
+            return (__bridge id<MTLRenderPipelineState>)p.pipeline;
+    }
     static const MTLVertexFormat formats[] = { MTLVertexFormatFloat, MTLVertexFormatFloat2, MTLVertexFormatFloat3, MTLVertexFormatFloat4,
                                                MTLVertexFormatUChar4, MTLVertexFormatUChar4Normalized };
     MTLVertexDescriptor* vertexDescriptor = [[MTLVertexDescriptor alloc] init];
@@ -1969,11 +2008,15 @@ static id<MTLRenderPipelineState> ImPlatform_Metal_LayoutPipeline(ImPlatform_Sha
     vertexDescriptor.layouts[0].stepFunction = MTLVertexStepFunctionPerVertex;
     id<MTLRenderPipelineState> pipeline = ImPlatform_Metal_CreatePipeline((__bridge id<MTLFunction>)program->mtlVertexFunction,
                                                                          (__bridge id<MTLFunction>)program->mtlFragmentFunction, vertexDescriptor,
-                                                                         program->blend);
+                                                                         blend, target, depth);
     if (pipeline && program->layoutPipelineCount < IM_COUNTOF(program->layoutPipelines))
     {
-        program->layoutPipelines[program->layoutPipelineCount].layout = vb->layout;
-        program->layoutPipelines[program->layoutPipelineCount++].pipeline = (__bridge_retained void*)pipeline;
+        auto& p = program->layoutPipelines[program->layoutPipelineCount++];
+        p.layout = vb->layout;
+        p.blend = blend;
+        p.format = target;
+        p.depth = depth;
+        p.pipeline = (__bridge_retained void*)pipeline;
     }
     return pipeline;
 }
@@ -1988,7 +2031,8 @@ IMPLATFORM_API void ImPlatform_DrawIndexed(unsigned int primitive_type, unsigned
         ImPlatform_BufferData_Metal* ib = g_MetalBoundIB;
         if (!g_CurrentRenderEncoder || !g_MetalBoundProgram || !vb || !ib || index_count == 0)
             return;
-        id<MTLRenderPipelineState> pipeline = ImPlatform_Metal_LayoutPipeline(g_MetalBoundProgram, vb);
+        id<MTLRenderPipelineState> pipeline = ImPlatform_Metal_LayoutPipeline(g_MetalBoundProgram, vb, g_MetalBoundProgram->blend,
+                                                                                  MTLPixelFormatBGRA8Unorm, false);
         if (!pipeline)
             return;
         vb->drawn = ib->drawn = ImGui::GetFrameCount();
@@ -2000,6 +2044,103 @@ IMPLATFORM_API void ImPlatform_DrawIndexed(unsigned int primitive_type, unsigned
         [encoder drawIndexedPrimitives:type indexCount:index_count indexType:u16 ? MTLIndexTypeUInt16 : MTLIndexTypeUInt32
                            indexBuffer:(__bridge id<MTLBuffer>)ib->buffer indexBufferOffset:(NSUInteger)start_index * (u16 ? 2 : 4)];
     }
+}
+
+IMPLATFORM_API bool ImPlatform_SupportsDepthDraw(void) { return g_GfxData.pMetalDevice != nullptr; }
+
+IMPLATFORM_API ImTextureID ImPlatform_CreateRenderTextureWithDepth(const ImPlatform_TextureDesc* desc)
+{
+    const ImTextureID color = ImPlatform_CreateRenderTexture(desc);
+    if (!color)
+        return (ImTextureID)0;
+
+    @autoreleasepool {
+        MTLTextureDescriptor* textureDescriptor = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatDepth32Float
+                                                                                                     width:desc->width
+                                                                                                    height:desc->height
+                                                                                                 mipmapped:NO];
+        textureDescriptor.usage       = MTLTextureUsageRenderTarget;
+        textureDescriptor.storageMode = MTLStorageModePrivate;
+        id<MTLTexture> depth = [(__bridge id<MTLDevice>)g_GfxData.pMetalDevice newTextureWithDescriptor:textureDescriptor];
+        if (!depth)
+        {
+            ImPlatform_DestroyTexture(color);
+            return (ImTextureID)0;
+        }
+        const ImPlatform_DepthTexture_Metal entry = { color, (__bridge_retained void*)depth };
+        g_MetalDepthTextures.push_back(entry);
+    }
+    return color;
+}
+
+// The constants of a stage at buffer 1 (b0), zero padded to 16 bytes, by at least a float4 more: shader parts' block
+// ends with the render pass mirror. Copied by the encoder, up to the 4 KB it takes.
+static void ImPlatform_Metal_SetMeshConstants(id<MTLRenderCommandEncoder> encoder, const void* data, unsigned int size, bool vertex)
+{
+    if (!data || !size)
+        return;
+    char padded[4096] = {};
+    memcpy(padded, data, size);
+    const NSUInteger length = ((size + 15u) & ~15u) + 16;
+    if (vertex)
+        [encoder setVertexBytes:padded length:length atIndex:1];
+    else
+        [encoder setFragmentBytes:padded length:length atIndex:1];
+}
+
+IMPLATFORM_API bool ImPlatform_DrawMesh(const ImPlatform_DrawMeshDesc* desc)
+{
+    const unsigned int constants_max = 4096 - 16;
+    if (!desc || !desc->program || !desc->vertices || !desc->indices || !g_RTRenderEncoder || desc->texture_count > 16
+        || (desc->texture_count && !desc->textures) || desc->vs_constants_size > constants_max || desc->ps_constants_size > constants_max)
+        return false;
+
+    @autoreleasepool {
+        ImPlatform_BufferData_Metal* vb = (ImPlatform_BufferData_Metal*)desc->vertices;
+        ImPlatform_BufferData_Metal* ib = (ImPlatform_BufferData_Metal*)desc->indices;
+        const bool u16 = ib->index_format == ImPlatform_IndexFormat_UInt16;
+        if ((size_t)desc->index_count * (u16 ? 2 : 4) > ib->size)
+            return false;
+        const ImPlatform_BlendDesc opaque = ImPlatform_BlendDesc_Preset(ImPlatform_BlendPreset_Opaque);
+        unsigned int blend = 0;     // Straight alpha
+        if (!desc->alpha_blend)
+            ImPlatform_BlendKey(&opaque, &blend);
+        id<MTLRenderPipelineState> pipeline = ImPlatform_Metal_LayoutPipeline((ImPlatform_ShaderProgramData_Metal*)desc->program, vb, blend,
+                                                                              g_RTFormat, g_RTHasDepth);
+        if (!pipeline)
+            return false;
+        void*& depth_state = g_MetalDepthStates[desc->depth_test][desc->depth_write];
+        if (!depth_state)
+        {
+            MTLDepthStencilDescriptor* depthDescriptor = [[MTLDepthStencilDescriptor alloc] init];
+            depthDescriptor.depthCompareFunction = desc->depth_test ? MTLCompareFunctionLessEqual : MTLCompareFunctionAlways;
+            depthDescriptor.depthWriteEnabled = desc->depth_write ? YES : NO;
+            id<MTLDepthStencilState> state = [(__bridge id<MTLDevice>)g_GfxData.pMetalDevice newDepthStencilStateWithDescriptor:depthDescriptor];
+            if (!state)
+                return false;
+            depth_state = (__bridge_retained void*)state;
+        }
+        if (desc->index_count == 0)
+            return true;
+
+        id<MTLRenderCommandEncoder> encoder = g_RTRenderEncoder;
+        [encoder setRenderPipelineState:pipeline];
+        if (g_RTHasDepth)
+            [encoder setDepthStencilState:(__bridge id<MTLDepthStencilState>)depth_state];
+        [encoder setFrontFacingWinding:MTLWindingCounterClockwise];
+        [encoder setCullMode:desc->cull_back ? MTLCullModeBack : MTLCullModeNone];
+        ImPlatform_Metal_SetMeshConstants(encoder, desc->vs_constants, desc->vs_constants_size, true);
+        ImPlatform_Metal_SetMeshConstants(encoder, desc->ps_constants, desc->ps_constants_size, false);
+        for (unsigned int i = 0; i < desc->texture_count; i++)
+            [encoder setFragmentTexture:(__bridge id<MTLTexture>)(void*)(uintptr_t)desc->textures[i] atIndex:i];
+        [encoder setFragmentSamplerState:(__bridge id<MTLSamplerState>)g_MetalSamplers[1][0] atIndex:0];
+        vb->drawn = ib->drawn = ImGui::GetFrameCount();
+        [encoder setVertexBuffer:(__bridge id<MTLBuffer>)vb->buffer offset:0 atIndex:0];
+        [encoder drawIndexedPrimitives:MTLPrimitiveTypeTriangle indexCount:desc->index_count
+                             indexType:u16 ? MTLIndexTypeUInt16 : MTLIndexTypeUInt32
+                           indexBuffer:(__bridge id<MTLBuffer>)ib->buffer indexBufferOffset:0];
+    }
+    return true;
 }
 
 

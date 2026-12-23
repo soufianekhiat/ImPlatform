@@ -49,6 +49,13 @@ struct ImPlatform_RTTracking_Vulkan {
     unsigned int        width, height;
     VkFormat            format;
     bool                rendered;       // A render pass wrote it (before that its layout is undefined).
+    // ImPlatform_CreateRenderTextureWithDepth, null without: the depth buffer, and the render pass and framebuffer that
+    // ImPlatform_BeginRenderToTexture begins in place of the color only ones.
+    VkImage             depthImage;
+    VkDeviceMemory      depthMemory;
+    VkImageView         depthView;
+    VkRenderPass        depthRenderPass;
+    VkFramebuffer       depthFramebuffer;
     ImPlatform_RTTracking_Vulkan* next;
 };
 static ImPlatform_RTTracking_Vulkan* g_RTTrackingHead  = NULL;
@@ -104,6 +111,7 @@ static ImPlatform_ShaderProgram g_CurrentUniformBlockProgram = nullptr;
 static VkCommandBuffer g_CurrentCommandBuffer = VK_NULL_HANDLE;
 static VkRenderPass g_CurrentRenderPass = VK_NULL_HANDLE;
 static void ImPlatform_Vulkan_ReleaseConstantRing();
+static void ImPlatform_Vulkan_FreeConstantSegment(VkCommandBuffer cmd);
 static void ImPlatform_Vulkan_ReleaseRetiredBuffers();
 
 // The render passes being recorded on the frame's command buffer, innermost last: the main viewport's or a queued render
@@ -1941,15 +1949,16 @@ IMPLATFORM_API bool ImPlatform_BeginRenderToTexture(ImTextureID texture)
     if (err != VK_SUCCESS) return false;
 
     // Begin render pass (loadOp = CLEAR handles the clear)
-    VkClearValue clear_value = {};
+    VkClearValue clear_values[2] = {};
+    clear_values[1].depthStencil.depth = 1.0f;
     VkRenderPassBeginInfo rp_info = {};
     rp_info.sType                    = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
-    rp_info.renderPass               = entry->renderPass;
-    rp_info.framebuffer              = entry->framebuffer;
+    rp_info.renderPass               = entry->depthRenderPass ? entry->depthRenderPass : entry->renderPass;
+    rp_info.framebuffer              = entry->depthRenderPass ? entry->depthFramebuffer : entry->framebuffer;
     rp_info.renderArea.extent.width  = entry->width;
     rp_info.renderArea.extent.height = entry->height;
-    rp_info.clearValueCount          = 1;
-    rp_info.pClearValues             = &clear_value;
+    rp_info.clearValueCount          = entry->depthRenderPass ? 2 : 1;
+    rp_info.pClearValues             = clear_values;
     vkCmdBeginRenderPass(entry->commandBuffer, &rp_info, VK_SUBPASS_CONTENTS_INLINE);
 
     VkViewport viewport = { 0, 0, (float)entry->width, (float)entry->height, 0.f, 1.f };
@@ -1978,6 +1987,7 @@ IMPLATFORM_API void ImPlatform_EndRenderToTexture(void)
     submit_info.pCommandBuffers    = &entry->commandBuffer;
     vkQueueSubmit(g_GfxData.queue, 1, &submit_info, VK_NULL_HANDLE);
     vkQueueWaitIdle(g_GfxData.queue);
+    ImPlatform_Vulkan_FreeConstantSegment(entry->commandBuffer);     // Its draws have completed
 }
 
 IMPLATFORM_API bool ImPlatform_CopyBackbuffer(ImTextureID dst) { (void)dst; return false; }
@@ -2033,6 +2043,11 @@ IMPLATFORM_API void ImPlatform_DestroyTexture(ImTextureID texture_id)
             vkDestroyCommandPool(g_GfxData.device, rt->commandPool, g_Allocator);
             vkDestroyFramebuffer(g_GfxData.device, rt->framebuffer, g_Allocator);
             vkDestroyRenderPass(g_GfxData.device, rt->renderPass, g_Allocator);
+            vkDestroyFramebuffer(g_GfxData.device, rt->depthFramebuffer, g_Allocator);  // Null handles are ignored
+            vkDestroyRenderPass(g_GfxData.device, rt->depthRenderPass, g_Allocator);
+            vkDestroyImageView(g_GfxData.device, rt->depthView, g_Allocator);
+            vkDestroyImage(g_GfxData.device, rt->depthImage, g_Allocator);
+            vkFreeMemory(g_GfxData.device, rt->depthMemory, g_Allocator);
             vkDestroyImageView(g_GfxData.device, rt->imageView, g_Allocator);
             vkDestroyImage(g_GfxData.device, rt->image, g_Allocator);
             vkFreeMemory(g_GfxData.device, rt->imageMemory, g_Allocator);
@@ -2252,6 +2267,7 @@ IMPLATFORM_API void ImPlatform_BindBuffers(ImPlatform_VertexBuffer vertex_buffer
 //   t0 -> set 0 binding 0: the texture of the draw command;
 //   s0 -> set 1 binding 0: ImGui's sampler (ImPlatform_PushSampler);
 //   b0 -> set 2 binding 0: the projection (float4x4, as D3D's vertex constant buffer);
+//         In the fragment stage, set 2 binding 2: the same but for ImPlatform_DrawMesh, which gives each stage its own;
 //   b1 -> set 2 binding 1: the parameters (BeginUniformBlock / SetUniform / EndUniformBlock);
 //   t1..t8 -> set 3 bindings 0..7: ImPlatform textures from ImPlatform_SetShaderTexture (a white texture when unset).
 // shortcut: the white texture is 2D, so a slot the shader declares Texture3D must be set before drawing; add a 1x1x1
@@ -2277,12 +2293,20 @@ struct ImPlatform_TextureSet_Vulkan
 };
 static const int g_TextureSetMax = 32;     // Per program
 
+enum ImPlatform_MeshState_Vulkan
+{
+    ImPlatform_MeshState_Mesh = 1, ImPlatform_MeshState_DepthTest = 2, ImPlatform_MeshState_DepthWrite = 4, ImPlatform_MeshState_Blend = 8,
+    ImPlatform_MeshState_CullBack = 16,
+    ImPlatform_MeshState_DepthTarget = 32,      // The render pass has a depth attachment: part of its compatibility
+};
+
 struct ImPlatform_PipelineVariant_Vulkan
 {
     VkFormat     format;        // Of the render pass's color attachment: what makes two of the passes here compatible
     ImGuiID      layout;        // 0: ImDrawVert; else a hash of the vertex buffer layout (ImPlatform_DrawIndexed)
     unsigned int topology;      // ImPlatform_DrawIndexed's primitive type
     unsigned int blend;         // ImPlatform_BlendKey the pipeline was built with
+    unsigned int mesh;          // ImPlatform_MeshState_Vulkan flags of ImPlatform_DrawMesh, 0 for the other draws
     VkPipeline   pipeline;
 };
 
@@ -2297,6 +2321,7 @@ struct ImPlatform_ShaderProgramData_Vulkan
     VkDescriptorSetLayout setLayouts[4];                        // ImGui's texture and sampler layouts, b0 / b1, t1..t8
     VkDescriptorPool descriptorPool;
     VkDescriptorSet constantSet;                                // Set 2: dynamic offsets into g_ConstantRing
+    VkDescriptorSet meshSamplerSet;                             // Set 1 of ImPlatform_DrawMesh (linear clamp), made on its first draw
     ImVector<char> parameters;                                  // b1
     bool extraTextures;                                         // The shaders read t1..t8
     ImTextureID textures[8];                                    // t1..t8, 0 when unset
@@ -2363,7 +2388,7 @@ static bool ImPlatform_Vulkan_PrepareSpirv(uint32_t* w, size_t count, ImPlatform
             return false;
         }
         w[set_at[(int)id]] = set;
-        w[binding_at[(int)id]] = set == 2 ? reg : set == 3 ? reg - 1 : 0;
+        w[binding_at[(int)id]] = set == 2 ? (reg == 0 && sd->stage == ImPlatform_ShaderStage_Fragment ? 2 : reg) : set == 3 ? reg - 1 : 0;
         sd->extraTextures |= set == 3;
     }
 
@@ -2445,6 +2470,14 @@ static void ImPlatform_Vulkan_ReleaseConstantRing()
     vkUnmapMemory(g_GfxData.device, g_ConstantRing.memory);
     ImPlatform_Vulkan_DestroyHostBuffer(g_ConstantRing.buffer, g_ConstantRing.memory);
     memset(&g_ConstantRing, 0, sizeof(g_ConstantRing));
+}
+
+// A command buffer whose submission has completed gives its segment back.
+static void ImPlatform_Vulkan_FreeConstantSegment(VkCommandBuffer cmd)
+{
+    for (ImPlatform_ConstantSegment_Vulkan& segment : g_ConstantRing.segments)
+        if (segment.cmd == cmd)
+            segment.cmd = VK_NULL_HANDLE;
 }
 
 // Copies a constant block (zero padded to g_ConstantBlockSize) for a draw recorded in cmd; returns its buffer offset.
@@ -2566,13 +2599,13 @@ IMPLATFORM_API void ImPlatform_DestroyShader(ImPlatform_Shader shader)
 }
 
 // The program's pipeline for a render pass, created on first use. A pipeline serves every render pass compatible with the
-// one it was created for, and outlives it: the passes here have one color attachment, one sample and no depth, so they
-// are compatible when 'format', the attachment's, is the same. Keyed by it, the pipelines of a program do not add up
-// with the render passes a window resize or a render texture creates. Without 'vertices' it reads ImDrawVert (Dear
+// one it was created for, and outlives it: the passes here have one color attachment, one sample and no depth but for
+// ImPlatform_DrawMesh's ('mesh', its state flags), so they are compatible when 'format', the attachment's, is the same.
+// Keyed by it, the pipelines of a program do not add up with the render passes a window resize or a render texture creates. Without 'vertices' it reads ImDrawVert (Dear
 // ImGui's draws); with them, attribute i of the buffer feeds the shader's location i (Slang numbers the inputs in
 // declaration order), as 'topology' (ImPlatform_DrawIndexed's primitive type).
 static VkPipeline ImPlatform_Vulkan_ProgramPipeline(ImPlatform_ShaderProgramData_Vulkan* program_data, VkRenderPass render_pass, VkFormat format,
-                                                    const ImPlatform_VertexBufferDesc* vertices = NULL, unsigned int topology = 0)
+                                                    const ImPlatform_VertexBufferDesc* vertices = NULL, unsigned int topology = 0, unsigned int mesh = 0)
 {
     ImGuiID layout = 0;
     if (vertices)
@@ -2586,7 +2619,7 @@ static VkPipeline ImPlatform_Vulkan_ProgramPipeline(ImPlatform_ShaderProgramData
     else if (program_data->customLayout)
         return VK_NULL_HANDLE;      // Its inputs are not ImDrawVert's
     for (const ImPlatform_PipelineVariant_Vulkan& v : program_data->pipelines)
-        if (v.format == format && v.layout == layout && v.topology == topology && v.blend == program_data->blend)
+        if (v.format == format && v.layout == layout && v.topology == topology && v.blend == program_data->blend && v.mesh == mesh)
             return v.pipeline;
 
     VkPipelineShaderStageCreateInfo stage[2] = {};
@@ -2660,7 +2693,7 @@ static VkPipeline ImPlatform_Vulkan_ProgramPipeline(ImPlatform_ShaderProgramData
     VkPipelineRasterizationStateCreateInfo raster_info = {};
     raster_info.sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO;
     raster_info.polygonMode = VK_POLYGON_MODE_FILL;
-    raster_info.cullMode = VK_CULL_MODE_NONE;
+    raster_info.cullMode = (mesh & ImPlatform_MeshState_CullBack) ? VK_CULL_MODE_BACK_BIT : VK_CULL_MODE_NONE;
     raster_info.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE;
     raster_info.lineWidth = 1.0f;
 
@@ -2688,6 +2721,17 @@ static VkPipeline ImPlatform_Vulkan_ProgramPipeline(ImPlatform_ShaderProgramData
 
     VkPipelineDepthStencilStateCreateInfo depth_info = {};
     depth_info.sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO;
+    if (mesh)
+    {
+        color_attachment.blendEnable = (mesh & ImPlatform_MeshState_Blend) ? VK_TRUE : VK_FALSE;
+        color_attachment.srcColorBlendFactor = VK_BLEND_FACTOR_SRC_ALPHA;
+        color_attachment.dstColorBlendFactor = color_attachment.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+        color_attachment.srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
+        color_attachment.colorBlendOp = color_attachment.alphaBlendOp = VK_BLEND_OP_ADD;
+        depth_info.depthTestEnable = (mesh & (ImPlatform_MeshState_DepthTest | ImPlatform_MeshState_DepthWrite)) ? VK_TRUE : VK_FALSE;
+        depth_info.depthWriteEnable = (mesh & ImPlatform_MeshState_DepthWrite) ? VK_TRUE : VK_FALSE;
+        depth_info.depthCompareOp = (mesh & ImPlatform_MeshState_DepthTest) ? VK_COMPARE_OP_LESS_OR_EQUAL : VK_COMPARE_OP_ALWAYS;
+    }
 
     VkPipelineColorBlendStateCreateInfo blend_info = {};
     blend_info.sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO;
@@ -2717,7 +2761,7 @@ static VkPipeline ImPlatform_Vulkan_ProgramPipeline(ImPlatform_ShaderProgramData
     pipeline_info.subpass = 0;
 
     // The global pipeline cache lets the compiled state be reused across runs (see ImPlatform_Vulkan_InitPipelineCache).
-    ImPlatform_PipelineVariant_Vulkan variant = { format, layout, topology, program_data->blend, VK_NULL_HANDLE };
+    ImPlatform_PipelineVariant_Vulkan variant = { format, layout, topology, program_data->blend, mesh, VK_NULL_HANDLE };
     VkResult err = vkCreateGraphicsPipelines(g_GfxData.device, g_VulkanPipelineCache, 1, &pipeline_info, g_Allocator, &variant.pipeline);
     if (err != VK_SUCCESS)
     {
@@ -2762,6 +2806,7 @@ IMPLATFORM_API ImPlatform_ShaderProgram ImPlatform_CreateShaderProgram(ImPlatfor
     program_data->pipelineLayout = VK_NULL_HANDLE;
     program_data->descriptorPool = VK_NULL_HANDLE;
     program_data->constantSet = VK_NULL_HANDLE;
+    program_data->meshSamplerSet = VK_NULL_HANDLE;
     program_data->extraTextures = vs_data->extraTextures || fs_data->extraTextures;
     program_data->customLayout = vs_data->customLayout;
     program_data->texture0 = 0;
@@ -2777,7 +2822,7 @@ IMPLATFORM_API ImPlatform_ShaderProgram ImPlatform_CreateShaderProgram(ImPlatfor
     for (int set = 0; set < 4 && ok; set++)
     {
         VkDescriptorSetLayoutBinding bindings[8] = {};
-        const uint32_t binding_count = set == 2 ? 2 : set == 3 ? 8 : 1;
+        const uint32_t binding_count = set == 2 ? 3 : set == 3 ? 8 : 1;
         for (uint32_t b = 0; b < binding_count; b++)
         {
             bindings[b].binding = b;
@@ -2806,14 +2851,14 @@ IMPLATFORM_API ImPlatform_ShaderProgram ImPlatform_CreateShaderProgram(ImPlatfor
     }
     if (ok)
     {
-        const VkDescriptorPoolSize pool_sizes[2] = { { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 2 },
+        const VkDescriptorPoolSize pool_sizes[3] = { { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 3 }, { VK_DESCRIPTOR_TYPE_SAMPLER, 1 },
                                                      { VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 8 * g_TextureSetMax } };
         VkDescriptorPoolCreateInfo pool_info = {};
         pool_info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
         pool_info.flags = VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT;     // Texture sets of destroyed textures
-        pool_info.poolSizeCount = program_data->extraTextures ? 2 : 1;
+        pool_info.poolSizeCount = program_data->extraTextures ? 3 : 2;
         pool_info.pPoolSizes = pool_sizes;
-        pool_info.maxSets = program_data->extraTextures ? 1 + g_TextureSetMax : 1;
+        pool_info.maxSets = program_data->extraTextures ? 2 + g_TextureSetMax : 2;
         ok = vkCreateDescriptorPool(g_GfxData.device, &pool_info, g_Allocator, &program_data->descriptorPool) == VK_SUCCESS;
     }
     if (ok)
@@ -2840,8 +2885,8 @@ IMPLATFORM_API ImPlatform_ShaderProgram ImPlatform_CreateShaderProgram(ImPlatfor
     }
 
     VkDescriptorBufferInfo buffer_info = { g_ConstantRing.buffer, 0, g_ConstantBlockSize };
-    VkWriteDescriptorSet writes[2] = {};
-    for (uint32_t b = 0; b < 2; b++)
+    VkWriteDescriptorSet writes[3] = {};
+    for (uint32_t b = 0; b < 3; b++)
     {
         writes[b].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
         writes[b].dstSet = program_data->constantSet;
@@ -2850,7 +2895,7 @@ IMPLATFORM_API ImPlatform_ShaderProgram ImPlatform_CreateShaderProgram(ImPlatfor
         writes[b].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC;
         writes[b].pBufferInfo = &buffer_info;
     }
-    vkUpdateDescriptorSets(g_GfxData.device, 2, writes, 0, nullptr);
+    vkUpdateDescriptorSets(g_GfxData.device, 3, writes, 0, nullptr);
 
     return (ImPlatform_ShaderProgram)program_data;
 }
@@ -3096,7 +3141,7 @@ static void ImPlatform_Vulkan_BindProgram(ImPlatform_ShaderProgramData_Vulkan* p
         ImPlatform_Vulkan_Projection(draw_data->DisplayPos.x, draw_data->DisplayPos.y, draw_data->DisplayPos.x + draw_data->DisplaySize.x,
                                      draw_data->DisplayPos.y + draw_data->DisplaySize.y, mvp);
     const ImVector<char>& b1 = g_PushedConstantsActive ? g_PushedConstants : program_data->parameters;
-    uint32_t offsets[2];
+    uint32_t offsets[3];
     if (!ImPlatform_Vulkan_WriteConstants(cmd, mvp, sizeof(mvp), &offsets[0]) ||
         !ImPlatform_Vulkan_WriteConstants(cmd, b1.Data, (uint32_t)b1.Size, &offsets[1]))
     {
@@ -3106,6 +3151,7 @@ static void ImPlatform_Vulkan_BindProgram(ImPlatform_ShaderProgramData_Vulkan* p
         reported = true;
         return;
     }
+    offsets[2] = offsets[0];
 
     VkDescriptorSet extra_set = VK_NULL_HANDLE;
     if (program_data->extraTextures && (extra_set = ImPlatform_Vulkan_TextureSet(program_data)) == VK_NULL_HANDLE)
@@ -3117,7 +3163,7 @@ static void ImPlatform_Vulkan_BindProgram(ImPlatform_ShaderProgramData_Vulkan* p
         texture_set = (VkDescriptorSet)program_data->texture0;
     if (texture_set != VK_NULL_HANDLE)
         vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, program_data->pipelineLayout, 0, 1, &texture_set, 0, nullptr);
-    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, program_data->pipelineLayout, 2, 1, &program_data->constantSet, 2, offsets);
+    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, program_data->pipelineLayout, 2, 1, &program_data->constantSet, 3, offsets);
     if (extra_set != VK_NULL_HANDLE)
         vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, program_data->pipelineLayout, 3, 1, &extra_set, 0, nullptr);
     g_BoundShaderProgram = program_data;
@@ -3903,6 +3949,208 @@ IMPLATFORM_API void ImPlatform_DrawIndexed(unsigned int primitive_type, unsigned
     vkCmdBindVertexBuffers(cmd, 0, 1, &vb->buffer, &zero);
     vkCmdBindIndexBuffer(cmd, ib->buffer, 0, ib->ib_desc.format == ImPlatform_IndexFormat_UInt16 ? VK_INDEX_TYPE_UINT16 : VK_INDEX_TYPE_UINT32);
     vkCmdDrawIndexed(cmd, index_count, 1, start_index, 0, 0);
+}
+
+IMPLATFORM_API bool ImPlatform_SupportsDepthDraw(void)
+{
+    if (!g_GfxData.physicalDevice)
+        return false;
+    VkFormatProperties props = {};
+    vkGetPhysicalDeviceFormatProperties(g_GfxData.physicalDevice, VK_FORMAT_D32_SFLOAT, &props);
+    return (props.optimalTilingFeatures & VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT) != 0;
+}
+
+IMPLATFORM_API ImTextureID ImPlatform_CreateRenderTextureWithDepth(const ImPlatform_TextureDesc* desc)
+{
+    if (!ImPlatform_SupportsDepthDraw())
+        return (ImTextureID)0;
+    const ImTextureID tex = ImPlatform_CreateRenderTexture(desc);
+    ImPlatform_RTTracking_Vulkan* entry = tex ? ImPlatform_FindRT_Vulkan(tex) : NULL;
+    if (!entry)
+        return (ImTextureID)0;
+
+    VkImageCreateInfo image_info = {};
+    image_info.sType       = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+    image_info.imageType   = VK_IMAGE_TYPE_2D;
+    image_info.format      = VK_FORMAT_D32_SFLOAT;
+    image_info.extent      = { desc->width, desc->height, 1 };
+    image_info.mipLevels   = 1;
+    image_info.arrayLayers = 1;
+    image_info.samples     = VK_SAMPLE_COUNT_1_BIT;
+    image_info.tiling      = VK_IMAGE_TILING_OPTIMAL;
+    image_info.usage       = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
+    image_info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    bool ok = vkCreateImage(g_GfxData.device, &image_info, g_Allocator, &entry->depthImage) == VK_SUCCESS;
+    if (ok)
+    {
+        VkMemoryRequirements req;
+        vkGetImageMemoryRequirements(g_GfxData.device, entry->depthImage, &req);
+        VkMemoryAllocateInfo alloc_info = {};
+        alloc_info.sType           = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+        alloc_info.allocationSize  = req.size;
+        alloc_info.memoryTypeIndex = ImPlatform_FindMemoryType(VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, req.memoryTypeBits);
+        ok = alloc_info.memoryTypeIndex != 0xFFFFFFFF
+            && vkAllocateMemory(g_GfxData.device, &alloc_info, g_Allocator, &entry->depthMemory) == VK_SUCCESS
+            && vkBindImageMemory(g_GfxData.device, entry->depthImage, entry->depthMemory, 0) == VK_SUCCESS;
+    }
+    if (ok)
+    {
+        VkImageViewCreateInfo view_info = {};
+        view_info.sType                       = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+        view_info.image                       = entry->depthImage;
+        view_info.viewType                    = VK_IMAGE_VIEW_TYPE_2D;
+        view_info.format                      = VK_FORMAT_D32_SFLOAT;
+        view_info.subresourceRange.aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT;
+        view_info.subresourceRange.levelCount = 1;
+        view_info.subresourceRange.layerCount = 1;
+        ok = vkCreateImageView(g_GfxData.device, &view_info, g_Allocator, &entry->depthView) == VK_SUCCESS;
+    }
+    if (ok)
+    {
+        VkAttachmentDescription attachments[2] = {};
+        attachments[0].format         = entry->format;
+        attachments[0].samples        = VK_SAMPLE_COUNT_1_BIT;
+        attachments[0].loadOp         = VK_ATTACHMENT_LOAD_OP_CLEAR;
+        attachments[0].storeOp        = VK_ATTACHMENT_STORE_OP_STORE;
+        attachments[0].stencilLoadOp  = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+        attachments[0].stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+        attachments[0].initialLayout  = VK_IMAGE_LAYOUT_UNDEFINED;
+        attachments[0].finalLayout    = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        attachments[1]                = attachments[0];
+        attachments[1].format         = VK_FORMAT_D32_SFLOAT;
+        attachments[1].storeOp        = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+        attachments[1].finalLayout    = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+        const VkAttachmentReference color_ref = { 0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL };
+        const VkAttachmentReference depth_ref = { 1, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL };
+        VkSubpassDescription subpass = {};
+        subpass.pipelineBindPoint       = VK_PIPELINE_BIND_POINT_GRAPHICS;
+        subpass.colorAttachmentCount    = 1;
+        subpass.pColorAttachments       = &color_ref;
+        subpass.pDepthStencilAttachment = &depth_ref;
+        VkSubpassDependency dep = ImPlatform_PassDependency();
+        const VkPipelineStageFlags depth_stages = VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
+        dep.srcStageMask  |= depth_stages;
+        dep.dstStageMask  |= depth_stages;
+        dep.srcAccessMask |= VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+        dep.dstAccessMask |= VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+        VkRenderPassCreateInfo rp_info = {};
+        rp_info.sType           = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO;
+        rp_info.attachmentCount = 2;
+        rp_info.pAttachments    = attachments;
+        rp_info.subpassCount    = 1;
+        rp_info.pSubpasses      = &subpass;
+        rp_info.dependencyCount = 1;
+        rp_info.pDependencies   = &dep;
+        ok = vkCreateRenderPass(g_GfxData.device, &rp_info, g_Allocator, &entry->depthRenderPass) == VK_SUCCESS;
+    }
+    if (ok)
+    {
+        const VkImageView views[2] = { entry->imageView, entry->depthView };
+        VkFramebufferCreateInfo fb_info = {};
+        fb_info.sType           = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO;
+        fb_info.renderPass      = entry->depthRenderPass;
+        fb_info.attachmentCount = 2;
+        fb_info.pAttachments    = views;
+        fb_info.width           = desc->width;
+        fb_info.height          = desc->height;
+        fb_info.layers          = 1;
+        ok = vkCreateFramebuffer(g_GfxData.device, &fb_info, g_Allocator, &entry->depthFramebuffer) == VK_SUCCESS;
+    }
+    if (!ok)
+    {
+        ImPlatform_DestroyTexture(tex);     // With what was made of the depth buffer
+        return (ImTextureID)0;
+    }
+    return tex;
+}
+
+// Set 1 of the mesh draws: Dear ImGui's sampler sets are only bound while it renders.
+static VkDescriptorSet ImPlatform_Vulkan_MeshSamplerSet(ImPlatform_ShaderProgramData_Vulkan* program_data)
+{
+    if (program_data->meshSamplerSet || !ImPlatform_Vulkan_ComputeLayout())      // It makes g_ComputeSampler: linear, clamp
+        return program_data->meshSamplerSet;
+    VkDescriptorSetAllocateInfo alloc_info = {};
+    alloc_info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+    alloc_info.descriptorPool = program_data->descriptorPool;
+    alloc_info.descriptorSetCount = 1;
+    alloc_info.pSetLayouts = &program_data->setLayouts[1];
+    if (vkAllocateDescriptorSets(g_GfxData.device, &alloc_info, &program_data->meshSamplerSet) != VK_SUCCESS)
+        return program_data->meshSamplerSet = VK_NULL_HANDLE;
+    VkDescriptorImageInfo info = {};
+    info.sampler = g_ComputeSampler;
+    VkWriteDescriptorSet write = {};
+    write.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+    write.dstSet = program_data->meshSamplerSet;
+    write.descriptorCount = 1;
+    write.descriptorType = VK_DESCRIPTOR_TYPE_SAMPLER;
+    write.pImageInfo = &info;
+    vkUpdateDescriptorSets(g_GfxData.device, 1, &write, 0, nullptr);
+    return program_data->meshSamplerSet;
+}
+
+// The constants of a stage: at most g_ConstantBlockSize bytes.
+IMPLATFORM_API bool ImPlatform_DrawMesh(const ImPlatform_DrawMeshDesc* desc)
+{
+    ImPlatform_RTTracking_Vulkan* rt = g_ActiveRTEntry;
+    if (!desc || !desc->program || !desc->vertices || !desc->indices || !rt || desc->texture_count > 9 || (desc->texture_count && !desc->textures))
+        return false;
+    ImPlatform_ShaderProgramData_Vulkan* prog = (ImPlatform_ShaderProgramData_Vulkan*)desc->program;
+    ImPlatform_BufferData_Vulkan* vb = (ImPlatform_BufferData_Vulkan*)desc->vertices;
+    ImPlatform_BufferData_Vulkan* ib = (ImPlatform_BufferData_Vulkan*)desc->indices;
+    if (vb->index || !ib->index || desc->index_count > ib->ib_desc.index_count
+        || desc->vs_constants_size > g_ConstantBlockSize || desc->ps_constants_size > g_ConstantBlockSize)
+        return false;
+    for (unsigned int i = 0; i < desc->texture_count; i++)
+        if (!ImPlatform_Vulkan_FindTexture(desc->textures[i]) || (VkDescriptorSet)desc->textures[i] == rt->descriptorSet)
+            return false;
+    if (desc->index_count == 0)
+        return true;
+
+    const unsigned int mesh = ImPlatform_MeshState_Mesh | (desc->depth_test ? ImPlatform_MeshState_DepthTest : 0)
+        | (desc->depth_write ? ImPlatform_MeshState_DepthWrite : 0) | (desc->alpha_blend ? ImPlatform_MeshState_Blend : 0)
+        | (desc->cull_back ? ImPlatform_MeshState_CullBack : 0) | (rt->depthRenderPass ? ImPlatform_MeshState_DepthTarget : 0);
+    VkCommandBuffer cmd = rt->commandBuffer;
+    const VkPipeline pipeline = ImPlatform_Vulkan_ProgramPipeline(prog, rt->depthRenderPass ? rt->depthRenderPass : rt->renderPass, rt->format,
+                                                                  &vb->vb_desc, 0, mesh);
+    const VkDescriptorSet sampler_set = ImPlatform_Vulkan_MeshSamplerSet(prog);
+    uint32_t offsets[3];    // b0 of the vertex stage, b1, b0 of the fragment stage
+    if (pipeline == VK_NULL_HANDLE || sampler_set == VK_NULL_HANDLE
+        || !ImPlatform_Vulkan_WriteConstants(cmd, desc->vs_constants, desc->vs_constants ? desc->vs_constants_size : 0, &offsets[0])
+        || !ImPlatform_Vulkan_WriteConstants(cmd, prog->parameters.Data, (uint32_t)prog->parameters.Size, &offsets[1])
+        || !ImPlatform_Vulkan_WriteConstants(cmd, desc->ps_constants, desc->ps_constants ? desc->ps_constants_size : 0, &offsets[2]))
+        return false;
+    VkDescriptorSet extra_set = VK_NULL_HANDLE;
+    if (prog->extraTextures)
+    {
+        ImTextureID kept[8];
+        memcpy(kept, prog->textures, sizeof(kept));
+        for (unsigned int i = 1; i < desc->texture_count; i++)
+            prog->textures[i - 1] = desc->textures[i];
+        extra_set = ImPlatform_Vulkan_TextureSet(prog);
+        memcpy(prog->textures, kept, sizeof(kept));
+        if (extra_set == VK_NULL_HANDLE)
+            return false;
+    }
+
+    // HLSL's clip space: y up
+    const VkViewport viewport = { 0.0f, (float)rt->height, (float)rt->width, -(float)rt->height, 0.0f, 1.0f };
+    vkCmdSetViewport(cmd, 0, 1, &viewport);
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
+    if (desc->texture_count)
+    {
+        const VkDescriptorSet texture_set = (VkDescriptorSet)desc->textures[0];
+        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, prog->pipelineLayout, 0, 1, &texture_set, 0, nullptr);
+    }
+    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, prog->pipelineLayout, 1, 1, &sampler_set, 0, nullptr);
+    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, prog->pipelineLayout, 2, 1, &prog->constantSet, 3, offsets);
+    if (extra_set != VK_NULL_HANDLE)
+        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, prog->pipelineLayout, 3, 1, &extra_set, 0, nullptr);
+    vb->drawn = ib->drawn = ImGui::GetFrameCount();
+    const VkDeviceSize zero = 0;
+    vkCmdBindVertexBuffers(cmd, 0, 1, &vb->buffer, &zero);
+    vkCmdBindIndexBuffer(cmd, ib->buffer, 0, ib->ib_desc.format == ImPlatform_IndexFormat_UInt16 ? VK_INDEX_TYPE_UINT16 : VK_INDEX_TYPE_UINT32);
+    vkCmdDrawIndexed(cmd, desc->index_count, 1, 0, 0, 0);
+    return true;
 }
 
 #endif // IM_GFX_VULKAN

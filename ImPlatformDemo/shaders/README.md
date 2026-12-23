@@ -31,7 +31,7 @@ The same registers as ImPlatform's Direct3D 11 backend:
 
 | Register | Content |
 |---|---|
-| `b0` | `float4x4 ProjMtx`, vertex stage (`mul(ProjMtx, float4(pos, 0, 1))`) |
+| `b0` | `float4x4 ProjMtx`, vertex stage (`mul(ProjMtx, float4(pos, 0, 1))`); with `ImPlatform_DrawMesh`, the constants of each stage |
 | `b1` | parameters, from `ImPlatform_BeginUniformBlock` / `SetUniform` / `EndUniformBlock` (D3D packing, back to back) |
 | `t0`, `s0` | the texture of the draw command and Dear ImGui's sampler |
 | `t1`..`t8` | textures from `ImPlatform_SetShaderTexture(program, name, slot, texture)`, slot 1..8 |

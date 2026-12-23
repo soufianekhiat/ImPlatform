@@ -317,6 +317,7 @@ unsigned int g_ImPlatform_BackbufferH = 0;
 // Render texture tracking
 struct ImPlatform_RTTracking_GL {
     GLuint       tex;
+    GLuint       depth;     // Renderbuffer, 0 without (ImPlatform_CreateRenderTextureWithDepth)
     unsigned int width, height;
     ImPlatform_RTTracking_GL* next;
 };
@@ -363,6 +364,41 @@ static const ImPlatform_FboFns_GL* ImPlatform_GL_Fbo()
         *(void**)&fns.Blit      = (void*)imgl3wGetProcAddress("glBlitFramebuffer");
     }
     return (fns.Gen && fns.Delete && fns.Bind && fns.Texture2D && fns.Blit) ? &fns : NULL;
+}
+
+// Depth buffers and depth, cull states (not in Dear ImGui's stripped loader either), loaded on first use.
+#define IMP_GL_RENDERBUFFER       0x8D41
+#define IMP_GL_DEPTH_ATTACHMENT   0x8D00
+#define IMP_GL_DEPTH_BUFFER_BIT   0x00000100
+struct ImPlatform_DepthFns_GL
+{
+    void (APIENTRYP GenRenderbuffers)(GLsizei, GLuint*);
+    void (APIENTRYP DeleteRenderbuffers)(GLsizei, const GLuint*);
+    void (APIENTRYP BindRenderbuffer)(GLenum, GLuint);
+    void (APIENTRYP RenderbufferStorage)(GLenum, GLenum, GLsizei, GLsizei);
+    void (APIENTRYP FramebufferRenderbuffer)(GLenum, GLenum, GLenum, GLuint);
+    void (APIENTRYP DepthFunc)(GLenum);
+    void (APIENTRYP DepthMask)(GLboolean);
+    void (APIENTRYP FrontFace)(GLenum);
+};
+static const ImPlatform_DepthFns_GL* ImPlatform_GL_Depth()
+{
+    static ImPlatform_DepthFns_GL fns = {};
+    static bool loaded = false;
+    if (!loaded)
+    {
+        loaded = true;
+        *(void**)&fns.GenRenderbuffers        = (void*)imgl3wGetProcAddress("glGenRenderbuffers");
+        *(void**)&fns.DeleteRenderbuffers     = (void*)imgl3wGetProcAddress("glDeleteRenderbuffers");
+        *(void**)&fns.BindRenderbuffer        = (void*)imgl3wGetProcAddress("glBindRenderbuffer");
+        *(void**)&fns.RenderbufferStorage     = (void*)imgl3wGetProcAddress("glRenderbufferStorage");
+        *(void**)&fns.FramebufferRenderbuffer = (void*)imgl3wGetProcAddress("glFramebufferRenderbuffer");
+        *(void**)&fns.DepthFunc               = (void*)imgl3wGetProcAddress("glDepthFunc");
+        *(void**)&fns.DepthMask               = (void*)imgl3wGetProcAddress("glDepthMask");
+        *(void**)&fns.FrontFace               = (void*)imgl3wGetProcAddress("glFrontFace");
+    }
+    return (fns.GenRenderbuffers && fns.DeleteRenderbuffers && fns.BindRenderbuffer && fns.RenderbufferStorage
+            && fns.FramebufferRenderbuffer && fns.DepthFunc && fns.DepthMask && fns.FrontFace) ? &fns : NULL;
 }
 
 // ImPlatform_DrawQuadNow resources (created on first use)
@@ -1479,6 +1515,7 @@ IMPLATFORM_API ImTextureID ImPlatform_CreateRenderTexture(const ImPlatform_Textu
 
     ImPlatform_RTTracking_GL* entry = new ImPlatform_RTTracking_GL();
     entry->tex    = tex;
+    entry->depth  = 0;
     entry->width  = desc->width;
     entry->height = desc->height;
     entry->next   = g_RTTrackingHead;
@@ -1515,6 +1552,14 @@ IMPLATFORM_API bool ImPlatform_PushRenderTarget(ImTextureID texture, bool clear)
     fbo->Texture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex, 0);
     glViewport(0, 0, (GLsizei)entry->width, (GLsizei)entry->height);
     glScissor(0, 0, (GLsizei)entry->width, (GLsizei)entry->height);
+    if (entry->depth)
+    {
+        // Cleared to far at each push, as on Direct3D
+        const ImPlatform_DepthFns_GL* depth = ImPlatform_GL_Depth();
+        depth->FramebufferRenderbuffer(GL_FRAMEBUFFER, IMP_GL_DEPTH_ATTACHMENT, IMP_GL_RENDERBUFFER, entry->depth);
+        depth->DepthMask(GL_TRUE);
+        glClear(IMP_GL_DEPTH_BUFFER_BIT);
+    }
     if (clear)
     {
         glClearColor(0.f, 0.f, 0.f, 0.f);
@@ -1679,6 +1724,16 @@ IMPLATFORM_API void ImPlatform_DestroyTexture(ImTextureID texture_id)
     GLuint tex = (GLuint)(intptr_t)texture_id;
     g_GL_Textures3D.find_erase_unsorted(tex);
     ImPlatform_GL_RecordTexture(tex, 0, 0, 0);     // Forgotten: GL may give the name to another texture.
+    for (ImPlatform_RTTracking_GL** e = &g_RTTrackingHead; *e; e = &(*e)->next)
+        if ((*e)->tex == tex)
+        {
+            ImPlatform_RTTracking_GL* rt = *e;
+            *e = rt->next;
+            if (rt->depth)
+                ImPlatform_GL_Depth()->DeleteRenderbuffers(1, &rt->depth);
+            delete rt;
+            break;
+        }
     glDeleteTextures(1, &tex);
 }
 
@@ -2006,6 +2061,7 @@ static void ImPlatform_GL_SetProjectionBlock(float L, float R, float T, float B,
     glBindBuffer(GL_UNIFORM_BUFFER, g_ProjectionUBO);
     glBufferData(GL_UNIFORM_BUFFER, sizeof(mvp), mvp, GL_DYNAMIC_DRAW);
     glBindBufferBase_Ptr(GL_UNIFORM_BUFFER, 0, g_ProjectionUBO);
+    glBindBufferBase_Ptr(GL_UNIFORM_BUFFER, 2, g_ProjectionUBO);     // g_GL_FragmentB0
     glBindBuffer(GL_UNIFORM_BUFFER, 0);
 }
 
@@ -2098,16 +2154,46 @@ static void ImPlatform_GL_StripBlockBindings(const char* source, ImGuiTextBuffer
     out->append(p);
 }
 
-static void ImPlatform_GL_BindBlocksByName(GLuint program, const ImPlatform_ShaderData_GL* shader_data)
+// ImPlatform_DrawMesh draws HLSL's clip space (y up, z in 0..w) into render textures stored top-down: a vertex shader
+// gets an epilogue that mirrors y and maps z to OpenGL's -w..w while imp_mesh is set, and does nothing otherwise.
+static void ImPlatform_GL_AddMeshClipSpace(ImGuiTextBuffer* source)
+{
+    const char* entry = strstr(source->c_str(), "void main(");
+    if (!entry)
+        return;
+    const int at = (int)(entry - source->c_str()) + 5;
+    ImGuiTextBuffer out;
+    out.append(source->c_str(), source->c_str() + at);
+    out.append("imp_");
+    out.append(source->c_str() + at);
+    out.append("\nuniform int imp_mesh;\n"
+               "void main()\n{\n    imp_main();\n"
+               "    if (imp_mesh != 0) gl_Position = vec4(gl_Position.x, -gl_Position.y, 2.0 * gl_Position.z - gl_Position.w, gl_Position.w);\n}\n");
+    source->Buf.swap(out.Buf);
+}
+
+// b0 of the fragment stage gets a binding of its own when the vertex stage does not declare the same cbuffer (OpenGL
+// links equal names into one block), so that ImPlatform_DrawMesh gives each stage its constants.
+static const GLuint g_GL_FragmentB0 = 2;
+
+static void ImPlatform_GL_BindBlocksByName(GLuint program, const ImPlatform_ShaderData_GL* vs, const ImPlatform_ShaderData_GL* fs)
 {
     if (!glGetUniformBlockIndex_Ptr || !glUniformBlockBinding_Ptr)
         return;
-    for (int i = 0; i < shader_data->block_count; i++)
-    {
-        const GLuint index = glGetUniformBlockIndex_Ptr(program, shader_data->block_names[i]);
-        if (index != 0xFFFFFFFFu)     // GL_INVALID_INDEX: optimized out
-            glUniformBlockBinding_Ptr(program, index, shader_data->block_bindings[i]);
-    }
+    const ImPlatform_ShaderData_GL* const stages[2] = { vs, fs };
+    for (const ImPlatform_ShaderData_GL* shader_data : stages)
+        for (int i = 0; i < shader_data->block_count; i++)
+        {
+            GLuint binding = shader_data->block_bindings[i];
+            bool shared = false;
+            for (int j = 0; j < vs->block_count; j++)
+                shared |= strcmp(vs->block_names[j], shader_data->block_names[i]) == 0;
+            if (binding == 0 && !shared)
+                binding = g_GL_FragmentB0;
+            const GLuint index = glGetUniformBlockIndex_Ptr(program, shader_data->block_names[i]);
+            if (index != 0xFFFFFFFFu)     // GL_INVALID_INDEX: optimized out
+                glUniformBlockBinding_Ptr(program, index, binding);
+        }
 }
 
 // Custom programs draw with Dear ImGui's vertex array, so its attributes are pointed at the program's own locations.
@@ -2201,6 +2287,8 @@ IMPLATFORM_API ImPlatform_Shader ImPlatform_CreateShader(const ImPlatform_Shader
     shader_data->block_count = 0;
     ImGuiTextBuffer source;
     ImPlatform_GL_StripBlockBindings(desc->source_code, &source, shader_data);
+    if (desc->stage == ImPlatform_ShaderStage_Vertex)
+        ImPlatform_GL_AddMeshClipSpace(&source);
 
     GLuint shader_id = ImPlatform_CompileShader_GL(shader_type, source.c_str());
     if (shader_id == 0)
@@ -2218,7 +2306,7 @@ IMPLATFORM_API ImPlatform_Shader ImPlatform_CreateShader(const ImPlatform_Shader
     // CreateShaderProgram will use them to compute the program-binary cache key.
     if (desc->cache_key && desc->cache_key[0])
     {
-        shader_data->source_code  = ImPlatform_StrDup_GL(desc->source_code);
+        shader_data->source_code  = ImPlatform_StrDup_GL(source.c_str());      // As compiled: what the cached binary holds
         shader_data->entry_point  = ImPlatform_StrDup_GL(desc->entry_point ? desc->entry_point : "main");
         shader_data->cache_key    = ImPlatform_StrDup_GL(desc->cache_key);
     }
@@ -2426,8 +2514,7 @@ IMPLATFORM_API ImPlatform_ShaderProgram ImPlatform_CreateShaderProgram(ImPlatfor
             ImPlatform_GL_SaveProgramBinary(program, cache_path, vs_data->cache_key);
     }
 
-    ImPlatform_GL_BindBlocksByName(program, vs_data);
-    ImPlatform_GL_BindBlocksByName(program, fs_data);
+    ImPlatform_GL_BindBlocksByName(program, vs_data, fs_data);
 
     ImPlatform_ShaderProgramData_GL* program_data = new ImPlatform_ShaderProgramData_GL();
     program_data->program_id = program;
@@ -2479,8 +2566,7 @@ int ImPlatform_GL_FinishProgram(ImPlatform_ShaderProgram program, ImGuiTextBuffe
         log->appendf("program: Shader program linking failed: %s\n", info);
         return -1;
     }
-    ImPlatform_GL_BindBlocksByName(data->program_id, data->pending[0]);
-    ImPlatform_GL_BindBlocksByName(data->program_id, data->pending[1]);
+    ImPlatform_GL_BindBlocksByName(data->program_id, data->pending[0], data->pending[1]);
     ImPlatform_GL_FindAttributes(data->program_id, data->attrib_locations);
     data->pending[0] = data->pending[1] = NULL;
     return 1;
@@ -3104,6 +3190,126 @@ IMPLATFORM_API void ImPlatform_DrawQuadNow(ImPlatform_ShaderProgram program, ImV
     glDrawElements(GL_TRIANGLES, 6, GL_UNSIGNED_SHORT, (void*)0);
     glBindVertexArray(0);
     glDeleteVertexArrays(1, &vao);
+}
+
+IMPLATFORM_API bool ImPlatform_SupportsDepthDraw(void) { return ImPlatform_GL_Fbo() && ImPlatform_GL_Depth() && glBindBufferBase_Ptr; }
+
+IMPLATFORM_API ImTextureID ImPlatform_CreateRenderTextureWithDepth(const ImPlatform_TextureDesc* desc)
+{
+    if (!ImPlatform_SupportsDepthDraw())
+        return (ImTextureID)0;
+    const ImTextureID tex = ImPlatform_CreateRenderTexture(desc);
+    if (!tex)
+        return (ImTextureID)0;
+    const ImPlatform_DepthFns_GL* depth = ImPlatform_GL_Depth();
+    GLuint rb = 0;
+    depth->GenRenderbuffers(1, &rb);
+    depth->BindRenderbuffer(IMP_GL_RENDERBUFFER, rb);
+    depth->RenderbufferStorage(IMP_GL_RENDERBUFFER, GL_DEPTH_COMPONENT32F, (GLsizei)desc->width, (GLsizei)desc->height);
+    depth->BindRenderbuffer(IMP_GL_RENDERBUFFER, 0);
+    g_RTTrackingHead->depth = rb;       // The entry ImPlatform_CreateRenderTexture just added
+    return tex;
+}
+
+// Texture i is bound to unit i: the units of a program's samplers past the first are those ImPlatform_SetShaderTexture
+// gave their names.
+IMPLATFORM_API bool ImPlatform_DrawMesh(const ImPlatform_DrawMeshDesc* desc)
+{
+    if (!desc || !desc->program || !desc->vertices || !desc->indices || desc->texture_count > 16
+        || (desc->texture_count && !desc->textures) || g_TargetDepth <= 0 || !ImPlatform_SupportsDepthDraw())
+        return false;
+    const ImPlatform_ShaderProgramData_GL* prog = (const ImPlatform_ShaderProgramData_GL*)desc->program;
+    ImPlatform_BufferData_GL* vb = (ImPlatform_BufferData_GL*)desc->vertices;
+    ImPlatform_BufferData_GL* ib = (ImPlatform_BufferData_GL*)desc->indices;
+    if (!prog->program_id || prog->pending[0] || !vb->vbo || !ib->ibo || desc->index_count > ib->ib_desc.index_count)
+        return false;
+
+    // b0 of each stage. A cbuffer both stages declare is one block here, which holds the vertex constants. Padded with
+    // zeros by a float4 more: shader parts' block ends with the render pass mirror.
+    static GLuint ubos[2] = {};
+    const void* data[2] = { desc->vs_constants ? desc->vs_constants : desc->ps_constants, desc->ps_constants };
+    const unsigned int sizes[2] = { desc->vs_constants ? desc->vs_constants_size : desc->ps_constants_size, desc->ps_constants_size };
+    ImVector<char> padded;
+    for (int i = 0; i < 2; i++)
+    {
+        if (!data[i] || !sizes[i])
+            continue;
+        padded.resize(0);
+        padded.resize((int)((sizes[i] + 15u) & ~15u) + 16, 0);
+        memcpy(padded.Data, data[i], sizes[i]);
+        if (!ubos[i])
+            glGenBuffers(1, &ubos[i]);
+        glBindBuffer(GL_UNIFORM_BUFFER, ubos[i]);
+        glBufferData(GL_UNIFORM_BUFFER, padded.Size, padded.Data, GL_STREAM_DRAW);
+        glBindBufferBase_Ptr(GL_UNIFORM_BUFFER, i == 0 ? 0 : g_GL_FragmentB0, ubos[i]);
+    }
+    glBindBuffer(GL_UNIFORM_BUFFER, 0);
+
+    const ImPlatform_DepthFns_GL* depth = ImPlatform_GL_Depth();
+    GLint previous_program = 0;
+    glGetIntegerv(GL_CURRENT_PROGRAM, &previous_program);
+    const GLboolean blend_on = glIsEnabled(GL_BLEND), cull_on = glIsEnabled(GL_CULL_FACE), depth_on = glIsEnabled(GL_DEPTH_TEST),
+                    scissor_on = glIsEnabled(GL_SCISSOR_TEST);
+
+    glDisable(GL_SCISSOR_TEST);
+    if (desc->depth_test || desc->depth_write)      // Nothing is written with the test off
+        glEnable(GL_DEPTH_TEST);
+    else
+        glDisable(GL_DEPTH_TEST);
+    depth->DepthFunc(desc->depth_test ? 0x0203 /*GL_LEQUAL*/ : 0x0207 /*GL_ALWAYS*/);
+    depth->DepthMask(desc->depth_write ? GL_TRUE : GL_FALSE);
+    if (desc->alpha_blend)
+    {
+        glEnable(GL_BLEND);
+        glBlendEquation(GL_FUNC_ADD);
+        glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+    }
+    else
+        glDisable(GL_BLEND);
+    if (desc->cull_back)
+        glEnable(GL_CULL_FACE);
+    else
+        glDisable(GL_CULL_FACE);
+    depth->FrontFace(0x0900 /*GL_CW*/);     // The mirrored y turns counterclockwise triangles around
+
+    glUseProgram(prog->program_id);
+    const GLint mesh = glGetUniformLocation(prog->program_id, "imp_mesh");
+    if (mesh != -1)
+        glUniform1i(mesh, 1);
+    for (unsigned int i = 0; i < desc->texture_count; i++)
+    {
+        const GLuint tex = (GLuint)(intptr_t)desc->textures[i];
+        glActiveTexture(GL_TEXTURE0 + i);
+        glBindTexture(g_GL_Textures3D.contains(tex) ? IMP_GL_TEXTURE_3D : GL_TEXTURE_2D, tex);
+        if (glBindSampler_Ptr)
+            glBindSampler_Ptr(i, g_Samplers[1][0]);
+    }
+
+    ImPlatform_BufferData_GL* const bound[2] = { g_BoundVertexBuffer, g_BoundIndexBuffer };
+    ImPlatform_BindBuffers(desc->vertices, desc->indices);
+    if (desc->index_count)
+        ImPlatform_DrawIndexed(0, desc->index_count, 0);
+    g_BoundVertexBuffer = bound[0];
+    g_BoundIndexBuffer = bound[1];
+
+    for (unsigned int i = 0; i < desc->texture_count; i++)
+    {
+        glActiveTexture(GL_TEXTURE0 + i);
+        glBindTexture(GL_TEXTURE_2D, 0);
+        if (glBindSampler_Ptr)
+            glBindSampler_Ptr(i, 0);
+    }
+    glActiveTexture(GL_TEXTURE0);
+    if (mesh != -1)
+        glUniform1i(mesh, 0);
+    glUseProgram((GLuint)previous_program);
+    depth->FrontFace(0x0901 /*GL_CCW*/);
+    depth->DepthMask(GL_TRUE);
+    if (blend_on) glEnable(GL_BLEND); else glDisable(GL_BLEND);
+    if (cull_on) glEnable(GL_CULL_FACE); else glDisable(GL_CULL_FACE);
+    if (depth_on) glEnable(GL_DEPTH_TEST); else glDisable(GL_DEPTH_TEST);
+    if (scissor_on) glEnable(GL_SCISSOR_TEST); else glDisable(GL_SCISSOR_TEST);
+    return true;
 }
 
 // One buffer, re-specified per push: callers may pop before drawing (as on D3D11, where the bound

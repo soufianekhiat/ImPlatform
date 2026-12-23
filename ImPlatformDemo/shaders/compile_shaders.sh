@@ -24,8 +24,9 @@ fi
 
 # Each register class in its own binding range (t 0-15, s 16-31, b 32-47, u 48+): the Vulkan backend moves them to
 # Dear ImGui's descriptor sets. OpenGL and WebGPU take GL_SHIFTS: b0 -> 0, b1 -> 1, t0 -> 16, s0 -> 32.
-VK_SHIFTS="-fvk-t-shift 0 0 -fvk-s-shift 16 0 -fvk-b-shift 32 0 -fvk-u-shift 48 0"
-GL_SHIFTS="-fvk-b-shift 0 0 -fvk-t-shift 16 0 -fvk-s-shift 32 0 -fvk-u-shift 48 0"
+# 39001: Slang reports the b0 of one stage overlapping the other's.
+VK_SHIFTS="-fvk-t-shift 0 0 -fvk-s-shift 16 0 -fvk-b-shift 32 0 -fvk-u-shift 48 0 -warnings-disable 39001"
+GL_SHIFTS="-fvk-b-shift 0 0 -fvk-t-shift 16 0 -fvk-s-shift 32 0 -fvk-u-shift 48 0 -warnings-disable 39001"
 # GLSL 330 links vertex outputs to fragment inputs by name: both sides are named after their location.
 RENAME_OUT=""
 RENAME_IN=""

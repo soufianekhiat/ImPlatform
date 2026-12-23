@@ -20,13 +20,15 @@ unsigned int g_ImPlatform_BackbufferH = 0;
 struct ImPlatform_RTTracking_DX10 {
     ID3D10ShaderResourceView*  pSRV;
     ID3D10RenderTargetView*    pRTV;
+    ID3D10DepthStencilView*    pDSV;    // Optional (ImPlatform_CreateRenderTextureWithDepth).
     unsigned int               width, height;
     ImPlatform_RTTracking_DX10* next;
 };
 static ImPlatform_RTTracking_DX10* g_RTTrackingHead = NULL;
 
 // Saved render target for Begin/EndRenderToTexture
-static ID3D10RenderTargetView* g_SavedRTV      = NULL;
+static bool                    g_TargetSaved   = false;
+static ID3D10RenderTargetView* g_SavedRTV      = NULL;      // Null when none was bound (before the first frame)
 static D3D10_VIEWPORT          g_SavedViewport  = {};
 static RECT                    g_SavedScissor   = {};
 static UINT                    g_SavedScissorCount = 0;
@@ -748,6 +750,7 @@ IMPLATFORM_API ImTextureID ImPlatform_CreateRenderTexture(const ImPlatform_Textu
     ImPlatform_RTTracking_DX10* entry = new ImPlatform_RTTracking_DX10();
     entry->pSRV   = pSRV;
     entry->pRTV   = pRTV;
+    entry->pDSV   = NULL;
     entry->width  = desc->width;
     entry->height = desc->height;
     entry->next   = g_RTTrackingHead;
@@ -769,6 +772,7 @@ IMPLATFORM_API bool ImPlatform_BeginRenderToTexture(ImTextureID texture)
 
     // Save current render target, viewport, and scissor
     UINT numViewports = 1;
+    g_TargetSaved = true;
     g_GfxData.pDevice->OMGetRenderTargets(1, &g_SavedRTV, NULL);
     g_GfxData.pDevice->RSGetViewports(&numViewports, &g_SavedViewport);
     g_SavedScissorCount = 1;
@@ -778,8 +782,10 @@ IMPLATFORM_API bool ImPlatform_BeginRenderToTexture(ImTextureID texture)
     ID3D10ShaderResourceView* nullSRV = NULL;
     g_GfxData.pDevice->PSSetShaderResources(0, 1, &nullSRV);
 
-    // Set new render target
-    g_GfxData.pDevice->OMSetRenderTargets(1, &entry->pRTV, NULL);
+    // Set new render target and its depth buffer, cleared to far
+    g_GfxData.pDevice->OMSetRenderTargets(1, &entry->pRTV, entry->pDSV);
+    if (entry->pDSV)
+        g_GfxData.pDevice->ClearDepthStencilView(entry->pDSV, D3D10_CLEAR_DEPTH, 1.0f, 0);
 
     D3D10_VIEWPORT vp = {};
     vp.Width    = entry->width;
@@ -798,14 +804,16 @@ IMPLATFORM_API bool ImPlatform_BeginRenderToTexture(ImTextureID texture)
 
 IMPLATFORM_API void ImPlatform_EndRenderToTexture(void)
 {
-    if (!g_GfxData.pDevice || !g_SavedRTV)
+    if (!g_GfxData.pDevice || !g_TargetSaved)
         return;
+    g_TargetSaved = false;
 
     g_GfxData.pDevice->OMSetRenderTargets(1, &g_SavedRTV, NULL);
     g_GfxData.pDevice->RSSetViewports(1, &g_SavedViewport);
     if (g_SavedScissorCount > 0)
         g_GfxData.pDevice->RSSetScissorRects(1, &g_SavedScissor);
-    g_SavedRTV->Release();
+    if (g_SavedRTV)
+        g_SavedRTV->Release();
     g_SavedRTV = NULL;
 }
 
@@ -849,6 +857,17 @@ IMPLATFORM_API void ImPlatform_DestroyTexture(ImTextureID texture_id)
         return;
 
     ID3D10ShaderResourceView* pSRV = (ID3D10ShaderResourceView*)texture_id;
+    for (ImPlatform_RTTracking_DX10** e = &g_RTTrackingHead; *e; e = &(*e)->next)
+        if ((*e)->pSRV == pSRV)
+        {
+            ImPlatform_RTTracking_DX10* dead = *e;
+            *e = dead->next;
+            dead->pRTV->Release();
+            if (dead->pDSV)
+                dead->pDSV->Release();
+            delete dead;
+            break;
+        }
     pSRV->Release();
 }
 
@@ -1684,6 +1703,143 @@ IMPLATFORM_API bool ImPlatform_ReadTexture(ImTextureID texture, unsigned int x, 
     pStaging->Unmap(0);
     pStaging->Release();
     return true;
+}
+
+IMPLATFORM_API bool ImPlatform_SupportsDepthDraw(void) { return true; }
+
+IMPLATFORM_API ImTextureID ImPlatform_CreateRenderTextureWithDepth(const ImPlatform_TextureDesc* desc)
+{
+    ImTextureID tex = ImPlatform_CreateRenderTexture(desc);
+    if (!tex)
+        return NULL;
+    D3D10_TEXTURE2D_DESC dd = {};
+    dd.Width = desc->width;
+    dd.Height = desc->height;
+    dd.MipLevels = 1;
+    dd.ArraySize = 1;
+    dd.Format = DXGI_FORMAT_D32_FLOAT;
+    dd.SampleDesc.Count = 1;
+    dd.Usage = D3D10_USAGE_DEFAULT;
+    dd.BindFlags = D3D10_BIND_DEPTH_STENCIL;
+    ID3D10Texture2D* depth = NULL;
+    HRESULT hr = g_GfxData.pDevice->CreateTexture2D(&dd, NULL, &depth);
+    if (SUCCEEDED(hr) && depth)
+    {
+        hr = g_GfxData.pDevice->CreateDepthStencilView(depth, NULL, &g_RTTrackingHead->pDSV);   // The entry just added
+        depth->Release();
+    }
+    if (FAILED(hr))
+    {
+        ImPlatform_DestroyTexture(tex);
+        return NULL;
+    }
+    return tex;
+}
+
+IMPLATFORM_API bool ImPlatform_DrawMesh(const ImPlatform_DrawMeshDesc* desc)
+{
+    ID3D10Device* dev = g_GfxData.pDevice;
+    if (!desc || !desc->program || !desc->vertices || !desc->indices || !dev || !g_TargetSaved || desc->texture_count > 16
+        || (desc->texture_count && !desc->textures))
+        return false;
+    ImPlatform_ShaderProgramData_DX10* prog = (ImPlatform_ShaderProgramData_DX10*)desc->program;
+    ImPlatform_BufferData_DX10* vb = (ImPlatform_BufferData_DX10*)desc->vertices;
+    ImPlatform_BufferData_DX10* ib = (ImPlatform_BufferData_DX10*)desc->indices;
+    if (!prog->pVertexShader || !prog->pPixelShader || !vb->pVertexBuffer || !vb->pInputLayout || !ib->pIndexBuffer
+        || desc->index_count > ib->ib_desc.index_count)
+        return false;
+
+    // shortcut: states and constant buffers are made for each draw; keep them if a DX10 application draws many meshes.
+    const bool dt = desc->depth_test, dw = desc->depth_write;
+    D3D10_DEPTH_STENCIL_DESC d = {};
+    d.DepthEnable = dt || dw;
+    d.DepthWriteMask = dw ? D3D10_DEPTH_WRITE_MASK_ALL : D3D10_DEPTH_WRITE_MASK_ZERO;
+    d.DepthFunc = dt ? D3D10_COMPARISON_LESS_EQUAL : D3D10_COMPARISON_ALWAYS;
+    D3D10_BLEND_DESC b = {};
+    b.BlendEnable[0] = desc->alpha_blend;
+    b.SrcBlend = D3D10_BLEND_SRC_ALPHA;
+    b.DestBlend = D3D10_BLEND_INV_SRC_ALPHA;
+    b.BlendOp = D3D10_BLEND_OP_ADD;
+    b.SrcBlendAlpha = D3D10_BLEND_ONE;
+    b.DestBlendAlpha = D3D10_BLEND_INV_SRC_ALPHA;
+    b.BlendOpAlpha = D3D10_BLEND_OP_ADD;
+    b.RenderTargetWriteMask[0] = D3D10_COLOR_WRITE_ENABLE_ALL;
+    D3D10_RASTERIZER_DESC r = {};
+    r.FillMode = D3D10_FILL_SOLID;
+    r.CullMode = desc->cull_back ? D3D10_CULL_BACK : D3D10_CULL_NONE;
+    r.FrontCounterClockwise = TRUE;
+    r.DepthClipEnable = TRUE;
+    ID3D10DepthStencilState* depth_state = NULL;
+    ID3D10BlendState* blend_state = NULL;
+    ID3D10RasterizerState* raster_state = NULL;
+    dev->CreateDepthStencilState(&d, &depth_state);
+    dev->CreateBlendState(&b, &blend_state);
+    dev->CreateRasterizerState(&r, &raster_state);
+
+    // Per-draw constant buffers (16-byte padded).
+    auto make_cb = [&](const void* data, unsigned int size) -> ID3D10Buffer* {
+        if (!data || !size)
+            return NULL;
+        ImVector<char> padded;
+        padded.resize((int)((size + 15u) & ~15u), 0);
+        memcpy(padded.Data, data, size);
+        D3D10_BUFFER_DESC bd = {};
+        bd.ByteWidth = (UINT)padded.Size;
+        bd.Usage = D3D10_USAGE_DEFAULT;
+        bd.BindFlags = D3D10_BIND_CONSTANT_BUFFER;
+        D3D10_SUBRESOURCE_DATA init = { padded.Data, 0, 0 };
+        ID3D10Buffer* buf = NULL;
+        dev->CreateBuffer(&bd, &init, &buf);
+        return buf;
+    };
+    ID3D10Buffer* vcb = make_cb(desc->vs_constants, desc->vs_constants_size);
+    ID3D10Buffer* pcb = make_cb(desc->ps_constants, desc->ps_constants_size);
+
+    const bool ok = depth_state && blend_state && raster_state;
+    if (ok)
+    {
+        const UINT stride = vb->vb_desc.vertex_stride, offset = 0;
+        vb->bound = ib->bound = true;
+        dev->IASetInputLayout(vb->pInputLayout);
+        dev->IASetVertexBuffers(0, 1, &vb->pVertexBuffer, &stride, &offset);
+        dev->IASetIndexBuffer(ib->pIndexBuffer, ib->ib_desc.format == ImPlatform_IndexFormat_UInt16 ? DXGI_FORMAT_R16_UINT : DXGI_FORMAT_R32_UINT, 0);
+        dev->IASetPrimitiveTopology(D3D10_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        dev->VSSetShader(prog->pVertexShader);
+        dev->PSSetShader(prog->pPixelShader);
+        dev->GSSetShader(NULL);
+        dev->VSSetConstantBuffers(0, 1, &vcb);
+        dev->PSSetConstantBuffers(0, 1, &pcb);
+        ID3D10ShaderResourceView* srvs[16] = {};
+        for (unsigned int i = 0; i < desc->texture_count; i++)
+            srvs[i] = (ID3D10ShaderResourceView*)desc->textures[i];
+        if (desc->texture_count)
+            dev->PSSetShaderResources(0, desc->texture_count, srvs);
+        if (g_Samplers[1][0])
+            dev->PSSetSamplers(0, 1, &g_Samplers[1][0]);
+        const float factor[4] = { 0, 0, 0, 0 };
+        dev->OMSetDepthStencilState(depth_state, 0);
+        dev->OMSetBlendState(blend_state, factor, 0xffffffff);
+        dev->RSSetState(raster_state);
+        dev->DrawIndexed(desc->index_count, 0, 0);
+
+        // Unbind inputs so the textures can be render targets later.
+        ID3D10ShaderResourceView* none[16] = {};
+        if (desc->texture_count)
+            dev->PSSetShaderResources(0, desc->texture_count, none);
+
+        // Direct3D 10 keeps no reference on what is bound: unbound before it is released.
+        ID3D10Buffer* no_cb = NULL;
+        dev->VSSetConstantBuffers(0, 1, &no_cb);
+        dev->PSSetConstantBuffers(0, 1, &no_cb);
+        dev->OMSetDepthStencilState(NULL, 0);
+        dev->OMSetBlendState(NULL, factor, 0xffffffff);
+        dev->RSSetState(NULL);
+    }
+    IUnknown* const made[] = { depth_state, blend_state, raster_state, vcb, pcb };
+    for (IUnknown* object : made)
+        if (object)
+            object->Release();
+    return ok;
 }
 
 // shortcut: no direct draws (IMPLATFORM_GFX_SUPPORT_DIRECT_DRAW, _RENDER_TARGETS) on DX10; port DX11's when a DX10
